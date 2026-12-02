@@ -10,7 +10,7 @@
 
 const NAME: &str = "cpu_branch";
 
-use crate::agent::perf_group::PerfGroup;
+use crate::agent::perf_group::CpuGroup;
 use crate::agent::*;
 use tracing::trace;
 
@@ -126,7 +126,7 @@ impl BranchInner {
 /// A struct that represents a CPU core and contains the branch counters
 struct Core {
     /// perf events for this core: branch instructions (leader), branch misses
-    group: PerfGroup,
+    group: CpuGroup,
     /// the core id
     id: usize,
 }
@@ -135,7 +135,7 @@ impl Core {
     /// A core whose CPU is offline now is kept, and its counters open when it
     /// comes online; see `crate::agent::perf_group`.
     pub fn new(id: usize) -> Result<Self, ()> {
-        match PerfGroup::open(NAME, id, 2, Box::new(open_group)) {
+        match CpuGroup::open(NAME, id, Box::new(open_group)) {
             Ok(group) => Ok(Core { group, id }),
             Err(_) => Err(()),
         }

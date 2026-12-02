@@ -8,7 +8,7 @@ use libbpf_rs::{MapCore, MapFlags, OpenObject, PrintLevel, RingBuffer, RingBuffe
 use metriken::group::SlotIdentity;
 use metriken::{CounterGroup, LazyCounter, RwLockCounterHistogram};
 
-use crate::agent::perf_group::{Judgement, Opener, PerfGroup};
+use crate::agent::perf_group::{CpuGroup, Judgement, Opener};
 use crate::agent::timing::AcquisitionGroup;
 use perf_event::ReadFormat;
 
@@ -227,12 +227,12 @@ pub struct PerfEvent {
 /// One CPU's perf event group and the metrics its members publish, in open
 /// order.
 ///
-/// The group is a [`PerfGroup`], so it is reopened after the CPU goes offline
+/// The group is a [`CpuGroup`], so it is reopened after the CPU goes offline
 /// and comes back, and its cumulative values continue from where the old
 /// events stopped.
 pub struct CpuPerfCounters {
     name: &'static str,
-    group: PerfGroup,
+    group: CpuGroup,
     metrics: Vec<&'static CounterGroup>,
     /// Whether we have already reported this group as not measuring, so the
     /// condition is announced once rather than on every refresh.
@@ -240,7 +240,7 @@ pub struct CpuPerfCounters {
 }
 
 impl CpuPerfCounters {
-    pub fn new(name: &'static str, group: PerfGroup, metrics: Vec<&'static CounterGroup>) -> Self {
+    pub fn new(name: &'static str, group: CpuGroup, metrics: Vec<&'static CounterGroup>) -> Self {
         Self {
             name,
             group,
@@ -445,6 +445,19 @@ impl PerfCounters {
     }
 }
 
+/// Point a BPF perf event array's entry for `cpu` at `counter`. Replacing an
+/// entry drops the array's reference to the event it held.
+fn set_perf_event_fd(name: &str, map: &impl MapCore, cpu: usize, counter: &perf_event::Counter) {
+    let fd = counter.as_raw_fd();
+    if let Err(e) = map.update(
+        &((cpu as u32).to_ne_bytes()),
+        &(fd.to_ne_bytes()),
+        MapFlags::ANY,
+    ) {
+        debug!("{name}: could not set CPU{cpu}'s perf event fd: {e}");
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Event {
     Hardware(perf_event::events::Hardware),
@@ -456,9 +469,8 @@ enum Event {
 /// One group per CPU, not one independent event per (event, CPU). The kernel
 /// schedules a group all-or-nothing: either every member gets a counter or
 /// none do. Opened independently, a sampler whose events outnumber the free
-/// counters gets some of them placed and the rest pinned-but-never-scheduled,
-/// reading a frozen value forever. For `cpu_perf` that means `cycles` counts
-/// and `instructions` does not, and the IPC computed downstream is fabricated
+/// counters gets some of them placed and the rest never scheduled. For
+/// `cpu_perf` that means `cycles` counts and `instructions` does not, and the IPC computed downstream is fabricated
 /// rather than missing. This mirrors what `cpu_branch`, `cpu_l3`, `cpu_dtlb`
 /// and `cpu_frequency` do.
 ///
@@ -1118,20 +1130,24 @@ where
             // its own handles on the arrays (duplicated fds of the same maps)
             // to point them at the new events. Replacing an entry drops the
             // array's reference to the old event.
-            let map_handles = |name: &str| -> Vec<libbpf_rs::MapHandle> {
-                self.perf_events
-                    .iter()
-                    .filter_map(
-                        |(map, _, _)| match libbpf_rs::MapHandle::try_from(skel.map(map)) {
-                            Ok(handle) => Some(handle),
-                            Err(e) => {
-                                warn!("{name}: could not duplicate the {map} map fd: {e}");
-                                None
-                            }
-                        },
+            let maps: Vec<&libbpf_rs::Map<'_>> = self
+                .perf_events
+                .iter()
+                .map(|(name, _, _)| skel.map(name))
+                .collect();
+            let handles: Option<Arc<[libbpf_rs::MapHandle]>> = maps
+                .iter()
+                .map(|map| libbpf_rs::MapHandle::try_from(*map))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Arc::from)
+                .inspect_err(|e| {
+                    warn!(
+                        "{}: could not duplicate a perf event array fd, so a CPU's \
+                         counters are not read by BPF after it goes offline and back: {e}",
+                        self.name
                     )
-                    .collect()
-            };
+                })
+                .ok();
 
             // The CPUs this sampler may claim counters on. With a
             // `reserved_pmu_cpus` mask the reservation covers only part of the
@@ -1142,34 +1158,33 @@ where
             for &cpu in allowed.iter() {
                 let name = self.name;
                 let opener_events = events.clone();
-                let opener: Opener =
+                let opener: Opener<Vec<perf_event::Counter>> =
                     Box::new(move |cpu| open_perf_group(name, cpu, &opener_events));
 
                 // Anything short of the whole group is dropped rather than
-                // published half-measured. A CPU that is offline now gets a
-                // closed group, opened when it comes online.
-                let group = match PerfGroup::open(name, cpu, events.len(), opener) {
-                    Ok(group) => group,
-                    Err(_) => continue,
+                // published half-measured.
+                let Ok(mut group) = CpuGroup::open(name, cpu, opener) else {
+                    continue;
                 };
 
-                let maps = map_handles(name);
-                if maps.len() != events.len() {
-                    continue;
-                }
-
-                let group = group.on_open(Box::new(move |cpu, counters| {
-                    for (map, counter) in maps.iter().zip(counters) {
-                        let fd = counter.as_raw_fd();
-                        if let Err(e) = map.update(
-                            &((cpu as u32).to_ne_bytes()),
-                            &(fd.to_ne_bytes()),
-                            MapFlags::ANY,
-                        ) {
-                            debug!("{name}: could not set CPU{cpu}'s perf event fd: {e}");
+                match handles.clone() {
+                    Some(handles) => {
+                        group = group.on_open(Box::new(move |cpu, counters| {
+                            for (map, counter) in handles.iter().zip(counters) {
+                                set_perf_event_fd(name, map, cpu, counter);
+                            }
+                        }));
+                    }
+                    None => {
+                        // Set once, and not re-pointed after a reopen; see
+                        // the warning above.
+                        if let Some(counters) = group.members() {
+                            for (map, counter) in maps.iter().zip(counters) {
+                                set_perf_event_fd(name, *map, cpu, counter);
+                            }
                         }
                     }
-                }));
+                }
 
                 perf_counters.push(CpuPerfCounters::new(name, group, metrics.clone()));
             }

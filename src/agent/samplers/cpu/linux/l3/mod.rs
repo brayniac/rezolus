@@ -9,7 +9,7 @@
 
 const NAME: &str = "cpu_l3";
 
-use crate::agent::perf_group::PerfGroup;
+use crate::agent::perf_group::{cpu_online, CpuGroup};
 use crate::agent::*;
 
 use perf_event::events::Event;
@@ -137,7 +137,7 @@ impl Event for LowLevelEvent {
 /// list of all CPUs in that L3 domain.
 struct L3Cache {
     /// perf events for this cache: access (leader), miss
-    group: PerfGroup,
+    group: CpuGroup,
     /// all cores which share this cache
     shared_cores: Vec<usize>,
 }
@@ -155,8 +155,10 @@ impl L3Cache {
     /// The counters are uncore events: the kernel migrates them to another
     /// CPU of the domain when the one they are on goes offline, so they
     /// survive anything short of the whole domain going offline. When it
-    /// does, the group is reopened on whichever CPU of the domain comes back
-    /// first; see `crate::agent::perf_group`.
+    /// does, the group is reopened on the first CPU of the domain that is
+    /// online; see `crate::agent::perf_group`. On Intel, an uncore box with
+    /// no online CPU refuses the open with `EINVAL`, and the retry repeats
+    /// until one is online.
     pub fn new(shared_cores: Vec<usize>) -> Result<Self, OpenError> {
         let cpu = *shared_cores.first().expect("empty l3 domain");
 
@@ -169,8 +171,11 @@ impl L3Cache {
 
         let cores = shared_cores.clone();
         let opener = Box::new(move |_: usize| open_group(&cores, access_event, miss_event));
+        // Worth an attempt once any CPU of the domain is online.
+        let cores = shared_cores.clone();
+        let gate = Box::new(move |_: usize| cores.iter().any(|&c| cpu_online(c)));
 
-        match PerfGroup::open(NAME, cpu, 2, opener) {
+        match CpuGroup::new(NAME, cpu, opener, gate) {
             Ok(group) => Ok(L3Cache {
                 group,
                 shared_cores,
@@ -556,8 +561,9 @@ fn spawn_threads_multi() -> anyhow::Result<(Vec<JoinHandle<()>>, Vec<SyncPrimiti
 
                 cache.refresh();
 
-                // The group is reopened only after every CPU of the domain
-                // went offline, which drops this thread's affinity: pin again.
+                // The thread loses its affinity when `shared_cores[0]` goes
+                // offline; it is pinned again only after a reopen, which
+                // follows the whole domain going offline.
                 if cache.take_reopened()
                     && !core_affinity::set_for_current(core_affinity::CoreId {
                         id: cache.shared_cores[0],

@@ -15,7 +15,7 @@
 
 const NAME: &str = "cpu_dtlb";
 
-use crate::agent::perf_group::PerfGroup;
+use crate::agent::perf_group::CpuGroup;
 use crate::agent::*;
 
 use perf_event::events::Event;
@@ -153,7 +153,7 @@ impl Event for LowLevelEvent {
 struct Core {
     /// perf events for this core: load misses (leader), and store misses when
     /// the processor has a separate store event and it opened
-    group: PerfGroup,
+    group: CpuGroup,
     /// whether the group has the store miss member
     store: bool,
     /// the core id
@@ -174,7 +174,7 @@ impl Core {
         // reopened group publishes the same metrics.
         if let Some(store_event) = store_event {
             let opener = Box::new(move |id| open_group(id, load_event, Some(store_event)));
-            match PerfGroup::open(NAME, id, 2, opener) {
+            match CpuGroup::open(NAME, id, opener) {
                 Ok(group) => {
                     return Ok(Core {
                         group,
@@ -183,13 +183,16 @@ impl Core {
                     })
                 }
                 Err(e) => {
-                    debug!("failed to enable the dtlb_store_miss counter on CPU{id}: {e}");
+                    debug!(
+                        "could not open the DTLB load and store miss group on CPU{id}, \
+                         trying load misses alone: {e}"
+                    );
                 }
             }
         }
 
         let opener = Box::new(move |id| open_group(id, load_event, None));
-        match PerfGroup::open(NAME, id, 1, opener) {
+        match CpuGroup::open(NAME, id, opener) {
             Ok(group) => Ok(Core {
                 group,
                 store: false,
