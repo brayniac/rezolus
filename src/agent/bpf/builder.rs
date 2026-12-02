@@ -362,9 +362,8 @@ impl PerfCounters {
                             counters.refresh();
 
                             // Taking a CPU offline drops every thread's
-                            // affinity to it, and a CPU that was offline at
-                            // startup could not be pinned to: pin again once
-                            // its group is reopened.
+                            // affinity to it: pin again once its group is
+                            // reopened.
                             if counters.take_reopened()
                                 && !core_affinity::set_for_current(core_affinity::CoreId {
                                     id: cpu,
@@ -474,13 +473,19 @@ enum Event {
 /// rather than missing. This mirrors what `cpu_branch`, `cpu_l3`, `cpu_dtlb`
 /// and `cpu_frequency` do.
 ///
-/// Only the leader carries `pinned`/`read_format`: they are group properties,
-/// applied to the whole group through it.
+/// Only the leader is `pinned`, which applies to the group through it. The
+/// leader's `read_format` (with `GROUP`) defines the group read; the members
+/// keep the builder's default `TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING`, which
+/// a detached member's own read uses.
 fn open_perf_group(
     name: &str,
     cpu: usize,
     events: &[Event],
 ) -> std::io::Result<Vec<perf_event::Counter>> {
+    if events.is_empty() {
+        return Err(std::io::Error::other("no perf events to open"));
+    }
+
     let mut counters: Vec<perf_event::Counter> = Vec::with_capacity(events.len());
 
     for event in events {
@@ -509,14 +514,10 @@ fn open_perf_group(
         match built {
             Ok(counter) => counters.push(counter),
             Err(e) => {
-                // An offline CPU is expected (and retried); anything else is
-                // worth a line.
-                if e.raw_os_error() != Some(libc::ENODEV) {
-                    debug!(
-                        "{name}: could not open the full perf event group on CPU{cpu}, \
-                         taking none of it: {e}"
-                    );
-                }
+                debug!(
+                    "{name}: could not open the full perf event group on CPU{cpu}, \
+                     taking none of it: {e}"
+                );
                 return Err(e);
             }
         }
@@ -1155,7 +1156,10 @@ where
             // without one this is every CPU, as before.
             let allowed = crate::agent::pmu::allowed_cpus(self.name, (0..cpus).collect());
 
-            for &cpu in allowed.iter() {
+            // A sampler with no `.perf_event()` calls opens no groups.
+            let perf_cpus: &[usize] = if events.is_empty() { &[] } else { &allowed };
+
+            for &cpu in perf_cpus {
                 let name = self.name;
                 let opener_events = events.clone();
                 let opener: Opener<Vec<perf_event::Counter>> =

@@ -132,8 +132,9 @@ struct Core {
 }
 
 impl Core {
-    /// A core whose CPU is offline now is kept, and its counters open when it
-    /// comes online; see `crate::agent::perf_group`.
+    /// A core whose CPU is offline at startup is left out. An opened group is
+    /// reopened after its CPU goes offline and back; see
+    /// `crate::agent::perf_group`.
     pub fn new(id: usize) -> Result<Self, ()> {
         match CpuGroup::open(NAME, id, Box::new(open_group)) {
             Ok(group) => Ok(Core { group, id }),
@@ -195,11 +196,8 @@ fn open_group(id: usize) -> std::io::Result<Vec<perf_event::Counter>> {
     Ok(vec![branch_instructions, branch_misses])
 }
 
-/// An offline CPU is expected and retried, so it is not logged.
 fn log_open_error(counter: &str, id: usize, e: &std::io::Error) {
-    if e.raw_os_error() != Some(libc::ENODEV) {
-        debug!("failed to enable the {counter} counter on CPU{id}: {e}");
-    }
+    debug!("failed to enable the {counter} counter on CPU{id}: {e}");
 }
 
 fn logical_cores() -> Result<Vec<usize>, std::io::Error> {

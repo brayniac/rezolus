@@ -129,8 +129,9 @@ struct Core {
 }
 
 impl Core {
-    /// A core whose CPU is offline now is kept, and its counters open when it
-    /// comes online; see `crate::agent::perf_group`.
+    /// A core whose CPU is offline at startup is left out. An opened group is
+    /// reopened after its CPU goes offline and back; see
+    /// `crate::agent::perf_group`.
     pub fn new(id: usize) -> Result<Self, ()> {
         match CpuGroup::open(NAME, id, Box::new(open_group)) {
             Ok(group) => Ok(Core { group, id }),
@@ -167,11 +168,7 @@ fn open_group(id: usize) -> std::io::Result<Vec<perf_event::Counter>> {
     let tsc_event = msr(MsrId::TSC, "tsc")?;
 
     let log = |counter: &'static str| {
-        move |e: &std::io::Error| {
-            if e.raw_os_error() != Some(libc::ENODEV) {
-                debug!("failed to enable the {counter} counter on CPU{id}: {e}");
-            }
-        }
+        move |e: &std::io::Error| debug!("failed to enable the {counter} counter on CPU{id}: {e}")
     };
 
     let mut tsc = perf_event::Builder::new(tsc_event)

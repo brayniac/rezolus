@@ -239,11 +239,7 @@ fn open_group_on(
             ReadFormat::TOTAL_TIME_ENABLED | ReadFormat::TOTAL_TIME_RUNNING | ReadFormat::GROUP,
         )
         .build()
-        .inspect_err(|e| {
-            if e.raw_os_error() != Some(libc::ENODEV) {
-                debug!("failed to create L3 access counter on CPU{cpu}: {e}");
-            }
-        })?;
+        .inspect_err(|e| debug!("failed to create L3 access counter on CPU{cpu}: {e}"))?;
 
     let miss = perf_event::Builder::new(miss_event)
         .one_cpu(cpu)
@@ -562,17 +558,19 @@ fn spawn_threads_multi() -> anyhow::Result<(Vec<JoinHandle<()>>, Vec<SyncPrimiti
                 cache.refresh();
 
                 // The thread loses its affinity when `shared_cores[0]` goes
-                // offline; it is pinned again only after a reopen, which
-                // follows the whole domain going offline.
-                if cache.take_reopened()
-                    && !core_affinity::set_for_current(core_affinity::CoreId {
-                        id: cache.shared_cores[0],
-                    })
-                {
-                    debug!(
-                        "failed to re-pin perf thread for core: {}",
-                        cache.shared_cores[0]
-                    );
+                // offline; it is pinned again, to the domain's first online
+                // CPU, only after a reopen, which follows the whole domain
+                // going offline.
+                if cache.take_reopened() {
+                    let core = cache
+                        .shared_cores
+                        .iter()
+                        .copied()
+                        .find(|&c| cpu_online(c))
+                        .unwrap_or(cache.shared_cores[0]);
+                    if !core_affinity::set_for_current(core_affinity::CoreId { id: core }) {
+                        debug!("failed to re-pin perf thread for core: {core}");
+                    }
                 }
 
                 psync.notify();

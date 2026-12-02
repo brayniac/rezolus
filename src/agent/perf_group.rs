@@ -36,8 +36,10 @@
 //! counters, so each member keeps an offset: the old event's final count is
 //! added to it when the group is retired, and every later read publishes
 //! `offset + count`. The published series does not go backwards. It is flat
-//! while the CPU is offline and until the group is reopened, up to
-//! [`RETRY_INTERVAL`] plus two refreshes after the CPU returns.
+//! while the CPU is offline and until the group is reopened. The retry timer
+//! and the online-CPU copy are each up to [`RETRY_INTERVAL`] old, and
+//! refreshes land on either side of the timer, so that can be about two
+//! [`RETRY_INTERVAL`]s plus two refreshes after the CPU returns.
 //!
 //! Only groups that opened at startup are reopened. A CPU that was offline
 //! when the sampler started is left out, as before.
@@ -224,6 +226,9 @@ impl<M: Members> PerfGroup<M> {
     ) -> io::Result<Self> {
         let members = opener(cpu)?;
         let len = members.len();
+        if len == 0 {
+            return Err(io::Error::other("a perf group needs at least one event"));
+        }
 
         Ok(Self {
             name,
@@ -399,7 +404,10 @@ mod linux {
         }
 
         fn read(&mut self, raw: &mut Vec<Option<u64>>) -> io::Result<(Times, bool)> {
-            let data = self[0].read_group()?;
+            let Some(leader) = self.first_mut() else {
+                return Err(io::Error::other("empty perf group"));
+            };
+            let data = leader.read_group()?;
 
             let times = match (data.time_enabled(), data.time_running()) {
                 (Some(enabled), Some(running)) => Times {
@@ -708,6 +716,71 @@ mod tests {
         assert_eq!(values(&mut group), None);
         assert!(group.take_reopened());
         assert_eq!(values(&mut group), Some((Judgement::Live, vec![121, 61])));
+    }
+
+    #[test]
+    fn a_group_with_no_events_is_refused() {
+        let opener: Opener<Script> = Box::new(|_| {
+            Ok(Script {
+                len: 0,
+                steps: VecDeque::new(),
+            })
+        });
+        assert!(PerfGroup::new("test", 0, opener, Box::new(|_| true)).is_err());
+    }
+
+    #[test]
+    fn a_reopened_group_detached_before_its_first_read_folds_nothing_twice() {
+        let (mut group, _opens) = group(
+            vec![
+                script(vec![
+                    live(10, &[100, 50]),
+                    detached(12, &[Some(110), Some(55)]),
+                ]),
+                // Offline again before the new group's first read, and the
+                // second member's own read fails: its count is 0, not 55.
+                script(vec![detached(3, &[Some(7), None])]),
+                script(vec![live(4, &[2, 1])]),
+            ],
+            Arc::new(Mutex::new(true)),
+        );
+
+        assert_eq!(values(&mut group), Some((Judgement::Live, vec![100, 50])));
+        assert_eq!(
+            values(&mut group),
+            Some((Judgement::Retired, vec![110, 55]))
+        );
+        assert_eq!(
+            values(&mut group),
+            Some((Judgement::Retired, vec![117, 55]))
+        );
+        assert_eq!(values(&mut group), Some((Judgement::Live, vec![119, 56])));
+    }
+
+    #[test]
+    fn a_reopen_with_a_different_member_count_stays_closed() {
+        let (mut group, opens) = group(
+            vec![
+                script(vec![live(10, &[100, 50]), live(10, &[100, 50])]),
+                Ok(Script {
+                    len: 1,
+                    steps: VecDeque::new(),
+                }),
+                script(vec![live(4, &[2, 1])]),
+            ],
+            Arc::new(Mutex::new(true)),
+        );
+
+        assert_eq!(values(&mut group), Some((Judgement::Live, vec![100, 50])));
+        assert_eq!(
+            values(&mut group),
+            Some((Judgement::Retired, vec![100, 50]))
+        );
+        assert!(!group.take_reopened(), "a one-member group is not taken");
+        assert_eq!(values(&mut group), None);
+        assert!(group.take_reopened());
+        assert!(opens.lock().unwrap().is_empty());
+        assert_eq!(values(&mut group), Some((Judgement::Live, vec![102, 51])));
     }
 
     #[test]

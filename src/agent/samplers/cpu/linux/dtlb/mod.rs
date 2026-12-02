@@ -161,8 +161,9 @@ struct Core {
 }
 
 impl Core {
-    /// A core whose CPU is offline now is kept, and its counters open when it
-    /// comes online; see `crate::agent::perf_group`.
+    /// A core whose CPU is offline at startup is left out. An opened group is
+    /// reopened after its CPU goes offline and back; see
+    /// `crate::agent::perf_group`.
     pub fn new(id: usize) -> Result<Self, ()> {
         let Some((load_event, store_event)) = get_events() else {
             return Err(());
@@ -182,6 +183,8 @@ impl Core {
                         id,
                     })
                 }
+                // An offline CPU: the load-only group would fail the same way.
+                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return Err(()),
                 Err(e) => {
                     debug!(
                         "could not open the DTLB load and store miss group on CPU{id}, \
@@ -245,11 +248,7 @@ fn open_group(
             ReadFormat::TOTAL_TIME_ENABLED | ReadFormat::TOTAL_TIME_RUNNING | ReadFormat::GROUP,
         )
         .build()
-        .inspect_err(|e| {
-            if e.raw_os_error() != Some(libc::ENODEV) {
-                debug!("failed to enable the dtlb_load_miss counter on CPU{id}: {e}");
-            }
-        })?;
+        .inspect_err(|e| debug!("failed to enable the dtlb_load_miss counter on CPU{id}: {e}"))?;
 
     let store_miss = match store_event {
         Some(store_event) => Some(
