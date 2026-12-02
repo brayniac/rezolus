@@ -351,6 +351,16 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
 
 ### Fixed
 
+- **`cpu_perf`, `cpu_branch`, `cpu_dtlb`, `cpu_frequency` and `cpu_l3` count
+  again on a CPU that goes offline and comes back.** The kernel removes a
+  CPU's perf events when it goes offline and does not restore them, so that
+  CPU's counters (cycles, instructions, branches, DTLB misses, APERF/MPERF/TSC)
+  stayed flat until the agent restarted; `cpu_l3` lost its counters only when
+  every CPU of an L3 domain went offline. Every release has this. The agent
+  now reopens them, retrying once a second (at refresh time) while the CPU
+  is offline, and the published counters continue from where they stopped,
+  so they do not go backwards. A CPU that is offline when the agent starts is
+  opened once it comes online; it was left out before.
 - **With `bpf_stats = true`, `rezolus_bpf_run_time` and
   `rezolus_bpf_run_count` are published at 0 for a sampler whose BPF programs
   have not run.** They were set only when the summed value was above 0, so a

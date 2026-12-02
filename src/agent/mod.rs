@@ -54,6 +54,11 @@ mod bpf;
 
 pub mod pmu;
 
+// Pure parts (the retire rule, the offsets) build everywhere so they are
+// tested on every platform; the group itself is Linux-only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod perf_group;
+
 #[cfg(target_os = "linux")]
 use bpf::*;
 
