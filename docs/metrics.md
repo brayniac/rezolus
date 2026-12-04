@@ -470,7 +470,7 @@ optimizing workloads.
 | Metric | Description | Metadata |
 |--------|-------------|----------|
 | `cpu_usage` | The amount of CPU time spent in different CPU states | `state={user,system}`, `id`: the CPU |
-| `cgroup_cpu_usage` | The amount of CPU time spent in different CPU states on a per-cgroup basis | `state={user,system}`, `name`: the name of the cgroup |
+| `cgroup_cpu_usage` | The amount of CPU time spent in different CPU states on a per-cgroup basis, from tick-sampled `utime`/`stime` (see below) | `state={user,system}`, `name`: the name of the cgroup |
 | `softirq` | The count of softirqs | `kind={hi,timer,net_tx,net_rx,block,irq_poll,tasklet,sched,hrtimer,rcu}` |
 | `softirq_time` | The time spent in softirq handlers | `kind={hi,timer,net_tx,net_rx,block,irq_poll,tasklet,sched,hrtimer,rcu}` |
 | `cpu_usage_exited_tasks` | CPU time of tasks that have exited, per CPU the exit ran on; includes the CPU a thread used under its own thread id before it exec'd from outside the group leader | `id` |
@@ -485,6 +485,24 @@ account interrupt time separately (`CONFIG_IRQ_TIME_ACCOUNTING`, which the
 kernel can still disable at boot). Softirqs run by `ksoftirqd` are in that
 thread's `system` time either way. `softirq_time` measures softirq handlers
 directly.
+
+`utime` and `stime` advance one scheduler tick at a time unless the CPU runs
+with `nohz_full` (`CONFIG_VIRT_CPU_ACCOUNTING_GEN` alone does not change
+this): each tick goes to the task running when it fires. Summed over a CPU
+the ticks are exact, so `cpu_usage` is as accurate as `/proc/stat`. For one
+cgroup, task or process they can be off when its runs line up with the tick.
+That happens under a CPU quota, whose period is a whole number of ticks and
+whose throttle, for a task that does not block, starts at a tick; and for
+tasks that run in bursts shorter than a few ticks. `cpu.stat` `usage_usec` comes from each task's
+`sum_exec_runtime`, which is exact, so the two differ. Measured on kernel 7.2
+x86_64 with HZ=250, against `usage_usec`, over 30 s windows: within 0.03% for
+a busy cgroup with no quota and within 1.4% for unthrottled cgroups that sleep
+often; 4% to 12% high for one busy thread throttled at quotas of 5 to 50 ms
+per 100 ms, 15% to 17% high for one thread doing 2 ms of work every 10 ms
+under a 10 ms quota, and 6% low for 16 threads each alternating 1 ms of work
+with 1 ms of sleep under a quota of one CPU. The error stays the same for the
+length of a run of one workload and changes between runs, so a single
+recording cannot show it.
 
 The sampler accounts CPU per task in every configuration: the per-CPU and
 per-cgroup deltas are computed from each thread's `utime`/`stime` whether
