@@ -205,6 +205,9 @@ Instruments CPU bandwidth quotas and throttling in container environments
 | `cgroup_cpu_bandwidth_quota` | The CPU bandwidth quota assigned to the cgroup in nanoseconds | `name`: the name of the cgroup |
 | `cgroup_cpu_throttled_time` | The total time a cgroup has been throttled by the CPU controller | `name`: the name of the cgroup |
 | `cgroup_cpu_throttled` | The number of times a cgroup has been throttled by the CPU controller |  `name`: the name of the cgroup |
+| `cgroup_cpu_bandwidth_periods` | The number of CFS bandwidth periods the cgroup's quota timer ran, as `cpu.stat` `nr_periods`; read from the period timer, so it advances every period while the cgroup has a quota and runnable tasks | `name`: the name of the cgroup |
+| `cgroup_cpu_bandwidth_throttled_periods` | The number of those periods in which the cgroup was throttled, as `cpu.stat` `nr_throttled` | `name`: the name of the cgroup |
+| `cgroup_cpu_bandwidth_throttled_time` | The kernel's throttled time for the cgroup, as `cpu.stat` `throttled_usec`, in nanoseconds | `name`: the name of the cgroup |
 
 ### cpu_cores
 
