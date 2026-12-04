@@ -163,6 +163,12 @@ fn add_cgroup_metrics(group: &mut Group, individual: bool) {
             "CPU Throttled Time",
             format!("{prefix}-cpu-throttled-time"),
             Unit::Time,
+        )
+        .with_description(
+            "Time the cgroup's per-CPU runqueues spent throttled, summed over CPUs, from \
+             throttle to unthrottle whether or not a task was waiting. Bandwidth Throttled \
+             Time on the Exceptions page is the kernel's figure, which counts only while a \
+             task was waiting, and reads lower when the cgroup's tasks block while throttled.",
         ),
         rate("cgroup_cpu_throttled_time"),
     );
@@ -192,10 +198,8 @@ fn add_cgroup_metrics(group: &mut Group, individual: bool) {
             Unit::Time,
         )
         .with_description(
-            "Throttled time divided by throttle events, per CPU runqueue. A throttle is \
-             counted when it starts and its time is added when it ends, so an interval can \
-             show more than any one throttle lasted, 0 while throttles are in progress, or \
-             a gap when throttles end and none start.",
+            "Throttled time divided by throttle events, per CPU runqueue. Both are added \
+             when a throttle ends, so an interval in which no throttle ended shows a gap.",
         ),
         format!(
             "{} / {}",

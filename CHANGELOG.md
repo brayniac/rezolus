@@ -375,6 +375,21 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   are now zeroed when a new cgroup is seen. Releases from 5.0.0 and the 6.0
   prereleases have this.
 
+- **`cgroup_cpu_throttled` counts throttles that took effect.** It was
+  incremented when `throttle_cfs_rq` was entered, and the kernel often returns
+  from it without throttling, when runtime is left in the cgroup's pool. On
+  kernel 7.2 a cgroup with a quota that was never throttled read about 100
+  throttles a second, and throttled cgroups read 1.5x to 7x their real count.
+  Releases from 5.0.0 and the 6.0 prereleases have this. A throttle is now
+  counted when it ends, with its time, so the Cgroups page's CPU Throttle
+  Events and Average Throttle Duration plots show only real throttles. The
+  descriptions of `cgroup_cpu_throttled_time` and
+  `cgroup_cpu_bandwidth_throttled_time`, and of the plots that show them, now
+  say how the two differ: the first counts a throttled runqueue from throttle
+  to unthrottle, the second (the kernel's `cpu.stat` `throttled_usec`) only
+  while a task is waiting on it. They agree to 0.1% for busy cgroups; the
+  first read 15% higher for a cgroup whose task blocks while throttled.
+
 - **A log y-axis no longer collapses when a series holds 0.** On a
   percentile chart with a log y-axis, a value of 0 or less is drawn at the
   decade floor of the smallest positive value, as a red dot whose tooltip
