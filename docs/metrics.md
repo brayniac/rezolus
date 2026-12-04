@@ -2031,9 +2031,17 @@ On every kernel, a switch that preempts the task counts as involuntary
 whatever the task's state, as the kernel counts it: a preempted task stays on
 the runqueue, and its runqueue latency is measured from the preemption.
 
+Runqueue latency and wait include time a task is held on a runqueue throttled
+by a cgroup CPU quota (`cpu.max`). The sampler times a task from its wakeup or
+preemption to its next switch-in and does not see the throttle in between, so
+a cgroup at its CPU limit shows runqueue wait close to its throttled time even
+on idle CPUs. Measured on kernel 7.2 with one busy thread under a quota of 20
+ms per 100 ms: 24.0 s of runqueue wait per 30 s against 23.9 s throttled, and
+under 0.15 s per 30 s for a thread under a quota it never reached.
+
 | Metric | Description | Metadata |
 |--------|-------------|----------|
-| `scheduler_runqueue_latency` | Distribution of the amount of time tasks were waiting in the runqueue | |
+| `scheduler_runqueue_latency` | Distribution of the time tasks waited between becoming runnable and running, including time held on a runqueue throttled by a cgroup CPU quota | |
 | `scheduler_running` | Distribution of the amount of time tasks were on-CPU | |
 | `scheduler_offcpu` | Distribution of the amount of time tasks were off-CPU | |
 | `scheduler_uninterruptible` | Distribution of the amount of time tasks were off-CPU in uninterruptible sleep (D state), a subset of `scheduler_offcpu` | |
