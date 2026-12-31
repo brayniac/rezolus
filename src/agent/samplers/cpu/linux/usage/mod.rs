@@ -558,16 +558,18 @@ fn init(config: Arc<Config>) -> SamplerResult {
         }
     );
 
-    // Exit and exec: the classic tracepoint programs wherever tracefs lists
-    // the events, else the tp_btf twin with BTF, else the raw_tp twin (see
-    // programs.rs). The other tracepoint programs: the tp_btf twin with BTF,
-    // else the raw_tp twin. cpuacct_account_field: the fentry twin (cheaper
-    // dispatch) where fentry can attach to it (`kernel_can_fentry`), else the
-    // kprobe. task_rename relabels per-task and per-process series, so
-    // neither twin loads without task_attribution or process_attribution.
+    // Exit and exec: the classic tracepoint programs from 5.16 wherever
+    // tracefs lists the events, else the tp_btf twin with BTF, else the
+    // raw_tp twin (see programs.rs). The other tracepoint programs: the
+    // tp_btf twin with BTF, else the raw_tp twin. cpuacct_account_field: the
+    // fentry twin (cheaper dispatch) where fentry can attach to it
+    // (`kernel_can_fentry`), else the kprobe. task_rename relabels per-task
+    // and per-process series, so neither twin loads without task_attribution
+    // or process_attribution.
     let lifecycle_kernel = programs::Kernel {
         classic: programs::classic_tracepoints_available(&programs::LIFECYCLE_EVENTS),
         btf,
+        release: crate::agent::bpf::kernel_release(),
     };
     let (exit_program, exec_program) = programs::lifecycle_programs(lifecycle_kernel);
     debug!("{NAME}: process exit by {exit_program}, exec by {exec_program}");

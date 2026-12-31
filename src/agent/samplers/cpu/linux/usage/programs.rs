@@ -4,21 +4,33 @@
 // program (`_btf`) and a `raw_tp` program (`_raw`), sharing one handler in
 // mod.bpf.c. Exactly one of each hook's three is loaded.
 //
-// The classic program is loaded wherever it can attach, on every kernel.
+// The classic program is loaded from 5.16 wherever tracefs lists the events.
+// Before 5.16 the perf path's record buffer is 2048 bytes, and an exec of a
+// longer path makes the kernel warn and skip the program; tracepoints there
+// run with preemption off, so the other programs do not skip.
+//
 // From 7.0 a `tp_btf` or `raw_tp` program runs preemptible, and a run
 // preempted at these hooks makes the program skip every other run on that
-// CPU until it resumes; the perf path that runs a classic program keeps
-// preemption off on every kernel. The change is in inline tracepoint macros
+// CPU until it resumes. A classic program runs with preemption off on every
+// kernel: the tracepoint disables it before 7.0, and the perf path does from
+// 7.0 (include/trace/perf.h:74). The change is in inline tracepoint macros
 // (7.0 `include/linux/tracepoint.h:305`) and leaves no function, symbol or
 // type to test for, so choosing by it would mean choosing by kernel version,
-// which a backport defeats. Before 7.0 the classic program costs a little
-// more per exit and exec and shares the global `bpf_prog_active` guard (see
-// the comment above the programs in mod.bpf.c); exits and execs are rare
-// enough for that cost not to decide it.
+// which a backport defeats; 5.16 is the only release tested, and a kernel
+// with a backported larger buffer only keeps the other programs. From 5.16 to
+// 6.19 the classic program costs a little more per exit and exec and shares
+// the global `bpf_prog_active` guard (see the comment above the programs in
+// mod.bpf.c); exits and execs are rare enough for that cost not to decide it.
+// A release that cannot be read or parsed keeps the other programs.
 //
 // A classic program attaches by the event's id in tracefs, which an agent in
 // a container may not have mounted. There the `tp_btf` program is loaded
 // with kernel BTF, else the `raw_tp` program, as before.
+//
+// A classic program also needs `perf_event_open`, which libbpf uses to attach
+// it. Where that is refused but `bpf()` is allowed, the attach fails, nothing
+// falls back to the other programs, and the sampler reads degraded (an
+// undeclared program is required, `sampler_status.rs`).
 
 /// The tracefs root libbpf reads a classic tracepoint's id from: debugfs's
 /// `tracing` directory when it exists, else `/sys/kernel/tracing`
@@ -52,11 +64,22 @@ pub(super) struct Kernel {
     /// The kernel exposes its own BTF, so a `tp_btf` program can load
     /// (`kernel_has_btf`).
     pub btf: bool,
+    /// The running kernel's `(major, minor)` (`kernel_release`), or `None`
+    /// when `/proc/sys/kernel/osrelease` cannot be read or parsed.
+    pub release: Option<(u32, u32)>,
 }
+
+/// The first release whose perf path has room for any exec record: before
+/// it `PERF_MAX_TRACE_SIZE` is 2048 (v5.15
+/// `include/linux/trace_events.h:674`; 8192 at v5.16), and a longer record
+/// makes `perf_trace_buf_alloc` warn once and return NULL (v5.15
+/// `kernel/trace/trace_event_perf.c:402`), so the program does not run.
+const CLASSIC_FROM: (u32, u32) = (5, 16);
 
 /// The programs to load for exit and exec on `kernel`, as (exit, exec).
 pub(super) fn lifecycle_programs(kernel: Kernel) -> (&'static str, &'static str) {
-    let i = if kernel.classic {
+    let classic = kernel.classic && kernel.release.is_some_and(|r| r >= CLASSIC_FROM);
+    let i = if classic {
         0
     } else if kernel.btf {
         1
@@ -83,18 +106,27 @@ pub(super) fn unused_lifecycle_programs(kernel: Kernel) -> Vec<&'static str> {
 // Called only from the Linux sampler; the tests on other platforms do not.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn classic_tracepoints_available(events: &[&str]) -> bool {
-    let root = tracefs_root(std::path::Path::new(DEBUGFS_TRACING).exists());
-    events_listed(std::path::Path::new(root), events)
+    events_listed_under(
+        std::path::Path::new(DEBUGFS_TRACING),
+        std::path::Path::new(TRACEFS),
+        events,
+    )
 }
 
-/// The root libbpf picks: `DEBUGFS_TRACING` when it exists, even if the
-/// events are only under `TRACEFS`, since libbpf does not look further.
-fn tracefs_root(debugfs_tracing_exists: bool) -> &'static str {
-    if debugfs_tracing_exists {
-        DEBUGFS_TRACING
+/// [`classic_tracepoints_available`] with the two roots given: the events
+/// are looked up under `debugfs_tracing` when it exists, even if they are
+/// only under `tracefs`, since libbpf does not look further.
+fn events_listed_under(
+    debugfs_tracing: &std::path::Path,
+    tracefs: &std::path::Path,
+    events: &[&str],
+) -> bool {
+    let root = if debugfs_tracing.exists() {
+        debugfs_tracing
     } else {
-        TRACEFS
-    }
+        tracefs
+    };
+    events_listed(root, events)
 }
 
 fn events_listed(root: &std::path::Path, events: &[&str]) -> bool {
@@ -108,34 +140,95 @@ fn events_listed(root: &std::path::Path, events: &[&str]) -> bool {
 mod tests {
     use super::*;
 
-    const ALL: [Kernel; 4] = [
-        Kernel {
-            classic: true,
-            btf: true,
-        },
-        Kernel {
-            classic: true,
-            btf: false,
-        },
-        Kernel {
-            classic: false,
-            btf: true,
-        },
-        Kernel {
-            classic: false,
-            btf: false,
-        },
+    const CLASSIC: (&str, &str) = (
+        "handle__sched_process_exit_tp",
+        "handle__sched_process_exec_tp",
+    );
+    const BTF: (&str, &str) = (
+        "handle__sched_process_exit_btf",
+        "handle__sched_process_exec_btf",
+    );
+    const RAW: (&str, &str) = (
+        "handle__sched_process_exit_raw",
+        "handle__sched_process_exec_raw",
+    );
+
+    /// The other programs, with BTF or without.
+    fn others(btf: bool) -> (&'static str, &'static str) {
+        if btf {
+            BTF
+        } else {
+            RAW
+        }
+    }
+
+    const RELEASES: [Option<(u32, u32)>; 6] = [
+        None,
+        Some((5, 8)),
+        Some((5, 15)),
+        Some((5, 16)),
+        Some((6, 12)),
+        Some((7, 0)),
     ];
 
+    fn every_kernel() -> impl Iterator<Item = Kernel> {
+        RELEASES.into_iter().flat_map(|release| {
+            [(true, true), (true, false), (false, true), (false, false)]
+                .into_iter()
+                .map(move |(classic, btf)| Kernel {
+                    classic,
+                    btf,
+                    release,
+                })
+        })
+    }
+
     #[test]
-    fn the_classic_programs_load_wherever_tracefs_lists_the_events() {
+    fn the_classic_programs_load_from_5_16_wherever_tracefs_lists_the_events() {
+        for release in [(5, 16), (6, 12), (7, 0), (7, 4), (8, 0)] {
+            for btf in [true, false] {
+                assert_eq!(
+                    lifecycle_programs(Kernel {
+                        classic: true,
+                        btf,
+                        release: Some(release),
+                    }),
+                    CLASSIC,
+                    "release: {release:?}, btf: {btf}"
+                );
+            }
+        }
+    }
+
+    /// Before 5.16 an exec of a long path would make the kernel warn in the
+    /// classic program's perf path.
+    #[test]
+    fn before_5_16_the_other_programs_load_though_tracefs_lists_the_events() {
+        for release in [(5, 15), (5, 8), (4, 19)] {
+            for btf in [true, false] {
+                assert_eq!(
+                    lifecycle_programs(Kernel {
+                        classic: true,
+                        btf,
+                        release: Some(release),
+                    }),
+                    others(btf),
+                    "release: {release:?}, btf: {btf}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_release_loads_the_other_programs() {
         for btf in [true, false] {
             assert_eq!(
-                lifecycle_programs(Kernel { classic: true, btf }),
-                (
-                    "handle__sched_process_exit_tp",
-                    "handle__sched_process_exec_tp"
-                ),
+                lifecycle_programs(Kernel {
+                    classic: true,
+                    btf,
+                    release: None,
+                }),
+                others(btf),
                 "btf: {btf}"
             );
         }
@@ -143,37 +236,39 @@ mod tests {
 
     #[test]
     fn without_tracefs_the_tp_btf_programs_load_with_btf() {
-        assert_eq!(
-            lifecycle_programs(Kernel {
-                classic: false,
-                btf: true
-            }),
-            (
-                "handle__sched_process_exit_btf",
-                "handle__sched_process_exec_btf"
-            )
-        );
+        for release in RELEASES {
+            assert_eq!(
+                lifecycle_programs(Kernel {
+                    classic: false,
+                    btf: true,
+                    release,
+                }),
+                BTF,
+                "release: {release:?}"
+            );
+        }
     }
 
     #[test]
     fn without_tracefs_or_btf_the_raw_tp_programs_load() {
-        assert_eq!(
-            lifecycle_programs(Kernel {
-                classic: false,
-                btf: false
-            }),
-            (
-                "handle__sched_process_exit_raw",
-                "handle__sched_process_exec_raw"
-            )
-        );
+        for release in RELEASES {
+            assert_eq!(
+                lifecycle_programs(Kernel {
+                    classic: false,
+                    btf: false,
+                    release,
+                }),
+                RAW,
+                "release: {release:?}"
+            );
+        }
     }
 
     /// Exactly one program of each hook stays loaded: two would run the
     /// handler twice per event, none would lose every exit or exec.
     #[test]
     fn every_other_program_is_disabled() {
-        for kernel in ALL {
+        for kernel in every_kernel() {
             let (exit, exec) = lifecycle_programs(kernel);
             let disabled = unused_lifecycle_programs(kernel);
             assert_eq!(disabled.len(), 4, "{kernel:?}");
@@ -207,10 +302,11 @@ mod tests {
         }
     }
 
+    /// The roots libbpf reads, as its `tracefs_path` names them.
     #[test]
-    fn libbpf_reads_debugfs_when_it_exists() {
-        assert_eq!(tracefs_root(true), "/sys/kernel/debug/tracing");
-        assert_eq!(tracefs_root(false), "/sys/kernel/tracing");
+    fn the_roots_are_libbpfs() {
+        assert_eq!(DEBUGFS_TRACING, "/sys/kernel/debug/tracing");
+        assert_eq!(TRACEFS, "/sys/kernel/tracing");
     }
 
     fn tracefs_with(events: &[(&str, &str)]) -> tempfile::TempDir {
@@ -223,12 +319,57 @@ mod tests {
         root
     }
 
-    #[test]
-    fn the_events_are_listed_when_each_has_an_id() {
-        let root = tracefs_with(&[
+    fn both_events() -> tempfile::TempDir {
+        tracefs_with(&[
             ("sched/sched_process_exit", "311\n"),
             ("sched/sched_process_exec", "312\n"),
-        ]);
+        ])
+    }
+
+    #[test]
+    fn the_events_are_read_from_debugfs_when_it_exists() {
+        let debugfs = both_events();
+        let tracefs = tempfile::tempdir().unwrap();
+        assert!(events_listed_under(
+            debugfs.path(),
+            tracefs.path(),
+            &LIFECYCLE_EVENTS
+        ));
+    }
+
+    /// libbpf does not look past an existing debugfs `tracing` directory.
+    #[test]
+    fn an_existing_debugfs_without_the_events_hides_tracefs() {
+        let debugfs = tempfile::tempdir().unwrap();
+        let tracefs = both_events();
+        assert!(!events_listed_under(
+            debugfs.path(),
+            tracefs.path(),
+            &LIFECYCLE_EVENTS
+        ));
+    }
+
+    #[test]
+    fn the_events_are_read_from_tracefs_without_debugfs() {
+        let scratch = tempfile::tempdir().unwrap();
+        let debugfs = scratch.path().join("absent");
+        let tracefs = both_events();
+        assert!(events_listed_under(
+            &debugfs,
+            tracefs.path(),
+            &LIFECYCLE_EVENTS
+        ));
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!events_listed_under(
+            &debugfs,
+            empty.path(),
+            &LIFECYCLE_EVENTS
+        ));
+    }
+
+    #[test]
+    fn the_events_are_listed_when_each_has_an_id() {
+        let root = both_events();
         assert!(events_listed(root.path(), &LIFECYCLE_EVENTS));
     }
 
