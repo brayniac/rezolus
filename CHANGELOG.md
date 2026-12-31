@@ -32,6 +32,17 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
 
 ### Added
 
+- A dashboard chart that does not show its samples faithfully (the Fidelity
+  panel's verdict is degraded: a sampler read every 60 s drawn at a 1 s step,
+  a hole in the samples, a series that starts late) has a Fidelity marker in
+  its header. Hovering it gives the panel's headline and reasons, in the
+  panel's words; clicking it opens the expanded chart with the panel open. A
+  faithful chart, and one nothing could be judged from, has none. A page asks
+  once for all of its charts (`POST /api/v1/fidelity_batch` on the server),
+  with what each chart was fetched with, and once more after a zoom, a step
+  change or a switch of the histogram heatmap; a selector several charts read
+  is read once. Not shown in a comparison, for a live agent or a recording
+  still being written, or on the cgroups page.
 - The viewer's expanded chart of a host-wide counter that is also recorded per
   cgroup (CPU usage, runqueue wait, uninterruptible wait, context switches,
   migrations in one direction, syscalls, cycles, instructions, page cache
