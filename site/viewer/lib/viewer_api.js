@@ -212,6 +212,15 @@ const ViewerApi = {
         ));
     },
 
+    // The sampling fidelity of every chart of a dashboard page
+    // (dashboard::fidelity::batch), the same JSON as the server's
+    // POST /api/v1/fidelity_batch. `signal` is accepted (unused:
+    // in-process) for parity with the server adapter.
+    async getFidelityBatch(body, { captureId = 'baseline' } = {}) {
+        ensureAttached(captureId);
+        return JSON.parse(registry.fidelity_batch(captureId, JSON.stringify(body)));
+    },
+
     async getInfo(captureId = 'baseline') {
         ensureAttached(captureId);
         return JSON.parse(registry.info(captureId));

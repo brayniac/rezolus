@@ -246,6 +246,23 @@ const ViewerApi = {
         });
     },
 
+    // The sampling fidelity of every chart of a dashboard page in one
+    // request (dashboard::fidelity::batch): `body` is the BatchRequest
+    // (features/fidelity_markers.js `batchRequest`), the answer each chart's
+    // `{ id, status, data }`. The WASM viewer answers the same from
+    // WasmCaptureRegistry::fidelity_batch.
+    async getFidelityBatch(body, { captureId = 'baseline', signal = undefined } = {}) {
+        const qs = captureId && captureId !== 'baseline'
+            ? `?capture=${encodeURIComponent(captureId)}` : '';
+        return backendRequest({
+            method: 'POST',
+            url: `/api/v1/fidelity_batch${qs}`,
+            body,
+            background: true,
+            signal,
+        });
+    },
+
     async getMetrics(source = null, captureId = 'baseline') {
         const params = new URLSearchParams();
         if (source) params.set('source', source);

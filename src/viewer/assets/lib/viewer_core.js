@@ -3,6 +3,7 @@
 
 import { ChartView } from './ui/chart_view.js';
 import { expandLink, selectButton, compareToggle } from './ui/chart_controls.js';
+import { fidelityMarker } from './features/fidelity_markers.js';
 import { isHistogramPlot, buildHistogramHeatmapSpec, resolvedStyle } from './charts/metric_types.js';
 import { renderCompareChart } from './compare/compare.js';
 import { captureContext } from './events/capture_events.js';
@@ -818,6 +819,7 @@ export function createGroupComponent(getState) {
                 chartsState, heatmapEnabled, heatmapLoading, heatmapDataCache,
                 toggles, setChartToggle, anchors, family, experimentQueryRange,
                 baselineAlias, experimentAlias, activeCgroupPattern = null,
+                pageFidelity = null,
             } = state;
             // A recording beside a comparison draws as one capture.
             const compareMode = groupCompares(state.compareMode, attrs);
@@ -840,10 +842,13 @@ export function createGroupComponent(getState) {
             // Per-chart description renders OUTSIDE the chart-wrapper as
             // a block above it (see renderChart), so it sits at body
             // font-size and isn't squeezed by the absolute-positioned
-            // header overlay. The header keeps title + compare toggles only.
+            // header overlay. The header keeps the title, the fidelity
+            // marker of a chart whose samples it shows badly (one capture
+            // only), and the compare toggles.
             const chartHeader = (_opts, spec) => m('div.chart-header', [
                 m('div.chart-title-row', [
                     m('span.chart-title', _opts.title),
+                    !compareMode && spec && fidelityMarker(pageFidelity, sectionRoute, spec),
                     compareMode && spec && compareToggle(spec, {
                         compareMode, toggles, setChartToggle,
                     }),
