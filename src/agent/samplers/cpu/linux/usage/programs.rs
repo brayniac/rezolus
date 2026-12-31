@@ -1,24 +1,24 @@
-//! Which programs run `sched_process_exit` and `sched_process_exec`.
-//!
-//! Each hook has three: a classic tracepoint program (`_tp`), a `tp_btf`
-//! program (`_btf`) and a `raw_tp` program (`_raw`), sharing one handler in
-//! mod.bpf.c. Exactly one of each hook's three is loaded.
-//!
-//! The classic program is loaded wherever it can attach, on every kernel.
-//! From 7.0 a `tp_btf` or `raw_tp` program runs preemptible, and a run
-//! preempted at these hooks makes the program skip every other run on that
-//! CPU until it resumes; the perf path that runs a classic program keeps
-//! preemption off on every kernel. The change is in inline tracepoint macros
-//! (7.0 `include/linux/tracepoint.h:305`) and leaves no function, symbol or
-//! type to test for, so choosing by it would mean choosing by kernel version,
-//! which a backport defeats. Before 7.0 the classic program costs a little
-//! more per exit and exec and shares the global `bpf_prog_active` guard (see
-//! the comment above the programs in mod.bpf.c); exits and execs are rare
-//! enough for that cost not to decide it.
-//!
-//! A classic program attaches by the event's id in tracefs, which an agent in
-//! a container may not have mounted. There the `tp_btf` program is loaded
-//! with kernel BTF, else the `raw_tp` program, as before.
+// Which programs run `sched_process_exit` and `sched_process_exec`.
+//
+// Each hook has three: a classic tracepoint program (`_tp`), a `tp_btf`
+// program (`_btf`) and a `raw_tp` program (`_raw`), sharing one handler in
+// mod.bpf.c. Exactly one of each hook's three is loaded.
+//
+// The classic program is loaded wherever it can attach, on every kernel.
+// From 7.0 a `tp_btf` or `raw_tp` program runs preemptible, and a run
+// preempted at these hooks makes the program skip every other run on that
+// CPU until it resumes; the perf path that runs a classic program keeps
+// preemption off on every kernel. The change is in inline tracepoint macros
+// (7.0 `include/linux/tracepoint.h:305`) and leaves no function, symbol or
+// type to test for, so choosing by it would mean choosing by kernel version,
+// which a backport defeats. Before 7.0 the classic program costs a little
+// more per exit and exec and shares the global `bpf_prog_active` guard (see
+// the comment above the programs in mod.bpf.c); exits and execs are rare
+// enough for that cost not to decide it.
+//
+// A classic program attaches by the event's id in tracefs, which an agent in
+// a container may not have mounted. There the `tp_btf` program is loaded
+// with kernel BTF, else the `raw_tp` program, as before.
 
 /// The tracefs root libbpf reads a classic tracepoint's id from: debugfs's
 /// `tracing` directory when it exists, else `/sys/kernel/tracing`

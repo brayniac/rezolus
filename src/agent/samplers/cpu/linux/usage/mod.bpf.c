@@ -1259,7 +1259,6 @@ static __always_inline int account__sched_process_exit(struct task_struct* task,
  */
 static __always_inline int account__sched_process_exec(struct task_struct* task, bool btf,
                                                        u32 old_pid) {
-
     // Every successful exec, before the return below for one from the leader.
     u32 cpu = bpf_get_smp_processor_id();
     if (cpu < MAX_CPUS)
@@ -1494,8 +1493,8 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
  * program on the host, whoever loaded it:
  *
  * - An exit or exec is skipped when the guard is already held on its CPU.
- *   These hooks run in process context, so the holder cannot be a program
- *   they interrupted; it is a user-space bpf() map operation, which raises
+ *   These hooks fire in process context, outside any other program of the
+ *   family, so the holder is a user-space bpf() map operation, which raises
  *   the guard with only migration disabled (bpf_disable_instrumentation) and
  *   can be preempted on a preemptible kernel. An exit or exec that runs on
  *   that CPU before the operation resumes is skipped.
