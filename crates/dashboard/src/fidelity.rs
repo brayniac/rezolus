@@ -856,47 +856,93 @@ pub fn parse_batch(body: &str) -> Result<BatchRequest, String> {
 /// is bad (a scope that does not parse, a query that does not) has an
 /// error answer; the others are judged.
 pub fn batch(source: &dyn MetricsSource, req: &BatchRequest) -> Vec<BatchAnswer> {
-    let mut reads = Reads::default();
-    req.charts
-        .iter()
-        .map(|c| {
-            let start = c.start.unwrap_or(req.start);
-            let end = c.end.unwrap_or(req.end);
-            let step = c.step.unwrap_or(req.step);
-            let answer =
-                crate::display_wire::query_options(c.rate_mode.as_deref(), c.scope.as_deref())
-                    .map_err(|e| (format!("invalid scope: {e}"), "bad_data"))
-                    .and_then(|opts| {
-                        fidelity_with(
-                            source,
-                            &c.query,
-                            start,
-                            end,
-                            step,
-                            display(c.points, start, end, c.drawn_start, c.drawn_end),
-                            &opts,
-                            &mut reads,
-                        )
-                        .map_err(|e| (e.to_string(), error_type(&e)))
-                    });
-            match answer {
-                Ok(f) => BatchAnswer {
-                    id: c.id.clone(),
-                    status: "success",
-                    data: Some(f),
-                    error: None,
-                    error_type: None,
-                },
-                Err((error, kind)) => BatchAnswer {
-                    id: c.id.clone(),
-                    status: "error",
-                    data: None,
-                    error: Some(error),
-                    error_type: Some(kind),
-                },
-            }
-        })
-        .collect()
+    let mut run = BatchRun::new(req.clone());
+    run.step(source, usize::MAX);
+    run.finish()
+}
+
+/// A [`batch`] judged a few charts at a time, for a caller that must not
+/// hold its thread for the whole page (the WASM viewer runs on the page's
+/// thread). The reads are kept across steps, so the answers and the cost
+/// are those of [`batch`].
+pub struct BatchRun {
+    req: BatchRequest,
+    reads: Reads,
+    answers: Vec<BatchAnswer>,
+}
+
+impl BatchRun {
+    pub fn new(req: BatchRequest) -> Self {
+        Self {
+            req,
+            reads: Reads::default(),
+            answers: Vec::new(),
+        }
+    }
+
+    /// Judge up to `charts` more charts; true once every chart is judged.
+    pub fn step(&mut self, source: &dyn MetricsSource, charts: usize) -> bool {
+        let from = self.answers.len();
+        let to = from.saturating_add(charts).min(self.req.charts.len());
+        for i in from..to {
+            let answer = judge(source, &self.req, &self.req.charts[i], &mut self.reads);
+            self.answers.push(answer);
+        }
+        self.done()
+    }
+
+    pub fn done(&self) -> bool {
+        self.answers.len() == self.req.charts.len()
+    }
+
+    /// The answers so far, in the request's order: every chart's once
+    /// [`step`](Self::step) has returned true.
+    pub fn finish(self) -> Vec<BatchAnswer> {
+        self.answers
+    }
+}
+
+/// One chart's answer in a batch.
+fn judge(
+    source: &dyn MetricsSource,
+    req: &BatchRequest,
+    c: &BatchChart,
+    reads: &mut Reads,
+) -> BatchAnswer {
+    let start = c.start.unwrap_or(req.start);
+    let end = c.end.unwrap_or(req.end);
+    let step = c.step.unwrap_or(req.step);
+    let answer = crate::display_wire::query_options(c.rate_mode.as_deref(), c.scope.as_deref())
+        .map_err(|e| (format!("invalid scope: {e}"), "bad_data"))
+        .and_then(|opts| {
+            fidelity_with(
+                source,
+                &c.query,
+                start,
+                end,
+                step,
+                display(c.points, start, end, c.drawn_start, c.drawn_end),
+                &opts,
+                reads,
+            )
+            .map_err(|e| (e.to_string(), error_type(&e)))
+        });
+    match answer {
+        Ok(f) => BatchAnswer {
+            id: c.id.clone(),
+            status: "success",
+            data: Some(f),
+            error: None,
+            error_type: None,
+        },
+        Err((error, kind)) => BatchAnswer {
+            id: c.id.clone(),
+            status: "error",
+            data: None,
+            error: Some(error),
+            error_type: Some(kind),
+        },
+    }
 }
 
 /// The instants each selector was read at, kept across the charts of one

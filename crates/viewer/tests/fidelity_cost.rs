@@ -129,3 +129,103 @@ fn a_fast_or_long_counter() {
         }
     }
 }
+
+/// Every plot's query and scope in a section's JSON.
+fn section_plots(v: &serde_json::Value, out: &mut Vec<(String, Option<String>)>) {
+    use serde_json::Value;
+    match v {
+        Value::Object(map) => {
+            if let Some(Value::String(q)) = map.get("promql_query") {
+                let scope = map.get("scope").and_then(Value::as_array).map(|uuids| {
+                    uuids
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                });
+                out.push((q.clone(), scope));
+            }
+            map.values().for_each(|v| section_plots(v, out));
+        }
+        Value::Array(items) => items.iter().for_each(|v| section_plots(v, out)),
+        _ => {}
+    }
+}
+
+/// What one dashboard page's charts cost to judge, one `fidelity` per
+/// chart and in one `fidelity_batch` (the shortest of three of each,
+/// alternated), over the whole recording at its interval with a 200-point budget
+/// (what a dashboard draws on opening a section), on the committed
+/// recordings: `cargo test --release -p viewer --test fidelity_cost
+/// a_dashboard_page -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn a_dashboard_page() {
+    for path in [
+        "tests/fixtures/released/v5.33.2-linux.dendro",
+        "site/viewer/data/demo.dendro",
+        "site/viewer/data/cachecannon.dendro",
+        "site/viewer/data/c24.dendro",
+        "site/viewer/data/disagg/sglang-nixl-16c.dendro",
+    ] {
+        let file = format!("{}/../../{path}", env!("CARGO_MANIFEST_DIR"));
+        let viewer = viewer::Viewer::new(std::fs::read(&file).unwrap(), path).unwrap();
+        let info: serde_json::Value = serde_json::from_str(&viewer.info()).unwrap();
+        let (start, end) = (
+            info["minTime"].as_f64().unwrap(),
+            info["maxTime"].as_f64().unwrap(),
+        );
+        let step = info["interval"].as_f64().unwrap();
+        let sections: serde_json::Value = serde_json::from_str(&viewer.get_sections()).unwrap();
+        println!("{path}: {:.0}s at {step}s", end - start);
+        for s in sections.as_array().unwrap() {
+            let route = s["route"].as_str().unwrap().trim_start_matches('/');
+            let Some(body) = viewer.get_section(route) else {
+                continue;
+            };
+            let mut plots = Vec::new();
+            section_plots(&serde_json::from_str(&body).unwrap(), &mut plots);
+            if plots.is_empty() {
+                continue;
+            }
+            let mut selectors = std::collections::HashSet::new();
+            let mut total = 0usize;
+            for (q, _) in &plots {
+                for span in dashboard::combined::selector_spans(q) {
+                    let sel = q[span.range()].to_string();
+                    selectors.insert(sel);
+                    total += 1;
+                }
+            }
+            let charts: Vec<serde_json::Value> = plots
+                .iter()
+                .enumerate()
+                .map(|(i, (q, scope))| {
+                    serde_json::json!({"id": i.to_string(), "query": q, "scope": scope, "points": 200})
+                })
+                .collect();
+            let body =
+                serde_json::json!({"start": start, "end": end, "step": step, "charts": charts})
+                    .to_string();
+            // Three of each, alternated; the shortest of each is printed.
+            let mut one_by_one = std::time::Duration::MAX;
+            let mut batch = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let begin = Instant::now();
+                for (q, scope) in &plots {
+                    viewer.fidelity(q, start, end, step, 200, "grid", scope.clone(), None, None);
+                }
+                one_by_one = one_by_one.min(begin.elapsed());
+                let begin = Instant::now();
+                viewer.fidelity_batch(&body);
+                batch = batch.min(begin.elapsed());
+            }
+            println!(
+                "  {route}: {} charts, {total} selectors ({} distinct): \
+                 one by one {one_by_one:.1?}, batch {batch:.1?}",
+                plots.len(),
+                selectors.len(),
+            );
+        }
+    }
+}

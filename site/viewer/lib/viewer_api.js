@@ -49,6 +49,11 @@ const logSectionTemplateError = (view) => {
 // every source. `scope` is an array of uuids, a string of them, or
 // null/undefined. An empty array is refused rather than read as every
 // source, which would read every recording of a combined archive.
+// How long a fidelity batch holds the page's thread before yielding it
+// (getFidelityBatch): a chart is not split, so one slow chart holds it
+// longer.
+const FIDELITY_SLICE_MS = 40;
+
 const scopeArg = (scope) => {
     if (scope === null || scope === undefined) return null;
     if (typeof scope === 'string') return scope;
@@ -214,11 +219,32 @@ const ViewerApi = {
 
     // The sampling fidelity of every chart of a dashboard page
     // (dashboard::fidelity::batch), the same JSON as the server's
-    // POST /api/v1/fidelity_batch. `signal` is accepted (unused:
-    // in-process) for parity with the server adapter.
-    async getFidelityBatch(body, { captureId = 'baseline' } = {}) {
+    // POST /api/v1/fidelity_batch. It runs on the page's thread, so it is
+    // judged one chart at a time (fidelity_batch_step), giving the page
+    // the thread back once FIDELITY_SLICE_MS have passed; the reads are
+    // shared across the whole page as on the server. `signal` aborts it
+    // between charts.
+    async getFidelityBatch(body, { captureId = 'baseline', signal = undefined } = {}) {
         ensureAttached(captureId);
-        return JSON.parse(registry.fidelity_batch(captureId, JSON.stringify(body)));
+        const started = JSON.parse(registry.fidelity_batch_start(captureId, JSON.stringify(body)));
+        if (started.status !== 'started') return started;
+        const run = started.run;
+        const aborted = () => {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        };
+        try {
+            let slice = performance.now();
+            while (!registry.fidelity_batch_step(run, 1)) {
+                if (performance.now() - slice >= FIDELITY_SLICE_MS) {
+                    await new Promise((resolve) => setTimeout(resolve, 0));
+                    aborted();
+                    slice = performance.now();
+                }
+            }
+            return JSON.parse(registry.fidelity_batch_finish(run));
+        } finally {
+            registry.fidelity_batch_cancel(run);
+        }
     },
 
     async getInfo(captureId = 'baseline') {

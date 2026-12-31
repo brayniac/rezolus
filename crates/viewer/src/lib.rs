@@ -1156,6 +1156,12 @@ pub struct WasmCaptureRegistry {
     /// Applied to every capture's template lookup; see
     /// [`WasmCaptureRegistry::set_prefer_registry_templates`].
     template_preference: TemplatePreference,
+    /// The fidelity batches being judged a few charts at a time
+    /// ([`WasmCaptureRegistry::fidelity_batch_start`]): run id, capture and
+    /// run. At most [`MAX_FIDELITY_RUNS`]; a run abandoned by the page is
+    /// dropped when a newer one would pass that.
+    fidelity_runs: Vec<(u32, String, dashboard::fidelity::BatchRun)>,
+    next_fidelity_run: u32,
     /// Whether a multi-recording archive attaches as a comparison whatever
     /// its recordings say; see [`WasmCaptureRegistry::set_compare_requested`].
     compare_requested: bool,
@@ -1292,6 +1298,8 @@ impl WasmCaptureRegistry {
             replaced_experiment: None,
             template_preference: TemplatePreference::Archive,
             compare_requested: false,
+            fidelity_runs: Vec::new(),
+            next_fidelity_run: 0,
         }
     }
 
@@ -1567,6 +1575,78 @@ impl WasmCaptureRegistry {
     pub fn fidelity_batch(&self, capture: &str, request: &str) -> Result<String, JsValue> {
         self.require_slot(capture)
             .map(|v| v.fidelity_batch(request))
+    }
+
+    /// Start judging a page's fidelity batch (`request`, as for
+    /// [`Self::fidelity_batch`]) a few charts at a time, so the page's
+    /// thread is not held for the whole page: `{"status":"started","run":N}`,
+    /// or the error [`Self::fidelity_batch`] gives for a bad request. Then
+    /// [`Self::fidelity_batch_step`] until it returns true, and
+    /// [`Self::fidelity_batch_finish`] for the answer, which is
+    /// [`Self::fidelity_batch`]'s.
+    pub fn fidelity_batch_start(
+        &mut self,
+        capture: &str,
+        request: &str,
+    ) -> Result<String, JsValue> {
+        self.require_slot(capture)?;
+        let req = match dashboard::fidelity::parse_batch(request) {
+            Ok(req) => req,
+            Err(e) => {
+                return Ok(serde_json::json!({
+                    "status": "error",
+                    "error": e,
+                    "errorType": "bad_data",
+                })
+                .to_string());
+            }
+        };
+        let run = self.next_fidelity_run;
+        self.next_fidelity_run = self.next_fidelity_run.wrapping_add(1);
+        if self.fidelity_runs.len() >= MAX_FIDELITY_RUNS {
+            self.fidelity_runs.remove(0);
+        }
+        self.fidelity_runs.push((
+            run,
+            capture.to_string(),
+            dashboard::fidelity::BatchRun::new(req),
+        ));
+        Ok(serde_json::json!({"status": "started", "run": run}).to_string())
+    }
+
+    /// Judge up to `charts` more charts of run `run`; true once all are
+    /// judged. An error when the run or its capture is gone.
+    pub fn fidelity_batch_step(&mut self, run: u32, charts: usize) -> Result<bool, JsValue> {
+        let i = self
+            .fidelity_runs
+            .iter()
+            .position(|(id, _, _)| *id == run)
+            .ok_or_else(|| JsValue::from_str("fidelity run not found"))?;
+        let (id, capture, mut batch) = self.fidelity_runs.remove(i);
+        let done = match self.slot(&capture) {
+            Some(v) => batch.step(v.reader.as_ref(), charts),
+            None => return Err(JsValue::from_str("capture not attached")),
+        };
+        self.fidelity_runs.insert(i, (id, capture, batch));
+        Ok(done)
+    }
+
+    /// The answer of run `run` once [`Self::fidelity_batch_step`] has
+    /// returned true, as [`Self::fidelity_batch`] gives it; the run is
+    /// forgotten.
+    pub fn fidelity_batch_finish(&mut self, run: u32) -> Result<String, JsValue> {
+        let i = self
+            .fidelity_runs
+            .iter()
+            .position(|(id, _, b)| *id == run && b.done())
+            .ok_or_else(|| JsValue::from_str("fidelity run not found or not done"))?;
+        let (_, _, batch) = self.fidelity_runs.remove(i);
+        Ok(serde_json::json!({"status": "success", "data": batch.finish()}).to_string())
+    }
+
+    /// Forget run `run`, done or not (a page that no longer wants it).
+    pub fn fidelity_batch_cancel(&mut self, run: u32) {
+        self.fidelity_runs.retain(|(id, _, _)| *id != run);
     }
 
     pub fn query(&self, capture: &str, query: &str, time: f64) -> Result<String, JsValue> {
@@ -1914,6 +1994,10 @@ impl WasmCaptureRegistry {
             .ok_or_else(|| JsValue::from_str("capture not attached"))
     }
 }
+
+/// The most fidelity batches a registry holds at once
+/// ([`WasmCaptureRegistry::fidelity_batch_start`]).
+const MAX_FIDELITY_RUNS: usize = 8;
 
 impl Default for WasmCaptureRegistry {
     fn default() -> Self {

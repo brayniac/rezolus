@@ -259,7 +259,25 @@ fn both_batch(path: &Path, body: &serde_json::Value) -> (serde_json::Value, serd
     reg.attach("baseline", std::fs::read(path).unwrap(), "run.dendro")
         .unwrap();
     let wasm = reg.fidelity_batch("baseline", &body).unwrap();
-    (server, serde_json::from_str(&wasm).unwrap())
+    let wasm: serde_json::Value = serde_json::from_str(&wasm).unwrap();
+    // The same batch judged two charts at a time, as the static site runs
+    // it to keep the page responsive, gives the same answer.
+    let started: serde_json::Value =
+        serde_json::from_str(&reg.fidelity_batch_start("baseline", &body).unwrap()).unwrap();
+    let stepped = if started["status"] == "started" {
+        let run = started["run"].as_u64().unwrap() as u32;
+        let mut steps = 1;
+        while !reg.fidelity_batch_step(run, 2).unwrap() {
+            steps += 1;
+        }
+        let charts = wasm["data"].as_array().map_or(0, Vec::len);
+        assert_eq!(steps, charts.div_ceil(2).max(1));
+        serde_json::from_str(&reg.fidelity_batch_finish(run).unwrap()).unwrap()
+    } else {
+        started
+    };
+    assert_eq!(stepped, wasm, "stepped");
+    (server, wasm)
 }
 
 /// A page of charts in one batch: both viewers give the same answers, and
