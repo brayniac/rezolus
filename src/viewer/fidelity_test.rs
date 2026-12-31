@@ -9,7 +9,7 @@ use rez::fixtures::{
 };
 
 use super::combined_test::{uuids_of, view};
-use super::routes::{fidelity_response, FidelityParams};
+use super::routes::{fidelity_batch_response, fidelity_response, FidelityParams};
 
 const SEC: u64 = 1_000_000_000;
 
@@ -247,5 +247,103 @@ fn both_viewers_refuse_a_step_that_is_not_a_positive_number() {
         assert_eq!(server["status"], "error", "{step}: {server}");
         assert_eq!(server["errorType"], "bad_data", "{step}");
         assert_eq!(wasm, server, "{step}");
+    }
+}
+
+/// The server's answer and the WASM viewer's to one page's batch, as JSON.
+fn both_batch(path: &Path, body: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+    let state = view(path, &[]);
+    let body = body.to_string();
+    let server = serde_json::to_value(&fidelity_batch_response(&state, None, &body).0).unwrap();
+    let mut reg = viewer::WasmCaptureRegistry::new();
+    reg.attach("baseline", std::fs::read(path).unwrap(), "run.dendro")
+        .unwrap();
+    let wasm = reg.fidelity_batch("baseline", &body).unwrap();
+    (server, serde_json::from_str(&wasm).unwrap())
+}
+
+/// A page of charts in one batch: both viewers give the same answers, and
+/// each chart's answer is what `/api/v1/fidelity` gives for it alone, with
+/// the page's range and step unless the chart names its own. Charts that
+/// read one selector share its read; the answers do not change for it.
+#[test]
+fn both_viewers_give_the_same_batch_and_it_matches_each_chart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cadences(dir.path());
+    let t0 = ANCHOR as f64 / 1e9;
+    let body = serde_json::json!({
+        "start": t0,
+        "end": t0 + 600.0,
+        "step": 1.0,
+        "charts": [
+            {"id": "a", "query": "fast_g"},
+            {"id": "b", "query": "fast_g", "points": 75},
+            {"id": "c", "query": "slow_g"},
+            {"id": "d", "query": "fast_g / slow_g", "points": 300},
+            {"id": "e", "query": "histogram_quantile(0.5, lat)"},
+            {"id": "f", "query": "irate(late_c[1m])", "step": 15.0},
+            {"id": "g", "query": "fast_g", "start": t0 + 100.0, "end": t0 + 220.0,
+             "points": 60, "drawn_start": t0, "drawn_end": t0 + 600.0},
+            {"id": "h", "query": "slow_g", "rate_mode": "raw"},
+            {"id": "i", "query": "sum("},
+            {"id": "j", "query": "fast_g", "scope": " , "},
+        ],
+    });
+    let (server, wasm) = both_batch(&path, &body);
+    assert_eq!(server["status"], "success", "{server}");
+    assert_eq!(wasm, server);
+    let answers = server["data"].as_array().unwrap();
+    let ids: Vec<&str> = answers.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+    for (chart, answer) in body["charts"].as_array().unwrap().iter().zip(answers) {
+        let id = chart["id"].as_str().unwrap();
+        let alone = FidelityParams {
+            query: chart["query"].as_str().unwrap().to_string(),
+            start: chart["start"].as_f64().unwrap_or(t0),
+            end: chart["end"].as_f64().unwrap_or(t0 + 600.0),
+            step: chart["step"].as_f64().unwrap_or(1.0),
+            points: chart["points"].as_u64().map(|p| p as usize),
+            rate_mode: chart["rate_mode"].as_str().map(str::to_string),
+            scope: chart["scope"].as_str().map(str::to_string),
+            drawn_start: chart["drawn_start"].as_f64(),
+            drawn_end: chart["drawn_end"].as_f64(),
+            ..FidelityParams::default()
+        };
+        let (single, _) = both(&path, alone);
+        let mut expected = single.clone();
+        expected
+            .as_object_mut()
+            .unwrap()
+            .insert("id".to_string(), id.into());
+        assert_eq!(answer, &expected, "{id}");
+    }
+    // The verdicts themselves, so equal answers are not equally empty.
+    let verdict = |i: usize| answers[i]["data"]["verdict"].as_str();
+    assert_eq!(verdict(0), Some("degraded"));
+    assert_eq!(answers[2]["data"]["degraded"][0]["reason"], "coarse");
+    assert_eq!(verdict(7), Some("faithful"));
+    assert_eq!(
+        answers[5]["data"]["degraded"][0]["reason"],
+        "missing_before"
+    );
+    assert_eq!(answers[8]["errorType"], "bad_data");
+    assert_eq!(answers[9]["errorType"], "bad_data");
+}
+
+#[test]
+fn both_viewers_refuse_a_batch_alike() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cadences(dir.path());
+    let too_many: Vec<serde_json::Value> = (0..=dashboard::fidelity::MAX_BATCH)
+        .map(|i| serde_json::json!({"id": i.to_string(), "query": "fast_g"}))
+        .collect();
+    for body in [
+        serde_json::json!({"start": 0.0}),
+        serde_json::json!({"start": 0.0, "end": 1.0, "step": 1.0, "charts": too_many}),
+    ] {
+        let (server, wasm) = both_batch(&path, &body);
+        assert_eq!(server["status"], "error", "{server}");
+        assert_eq!(server["errorType"], "bad_data");
+        assert_eq!(wasm, server);
     }
 }

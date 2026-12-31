@@ -52,6 +52,11 @@ pub fn app(livereload: LiveReloadLayer, app_state: AppState) -> Router {
         .route("/query", get(instant_query))
         .route("/query_range", get(range_query))
         .route("/fidelity", get(fidelity_handler))
+        .route(
+            "/fidelity_batch",
+            axum::routing::post(fidelity_batch_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/labels", get(label_names))
         .route("/label/{name}/values", get(label_values))
         .route("/metadata", get(metadata))
@@ -609,6 +614,43 @@ pub(super) fn fidelity_response(
             ),
             &qopts,
         )
+    })
+}
+
+/// The capture a `POST /api/v1/fidelity_batch` reads (`?capture=`).
+#[derive(serde::Deserialize, Default)]
+pub(super) struct CaptureQuery {
+    #[serde(default)]
+    pub(super) capture: Option<String>,
+}
+
+/// The sampling fidelity of every chart of a dashboard page in one request
+/// (`dashboard::fidelity::batch`): the body is a JSON
+/// `dashboard::fidelity::BatchRequest`, the answer each chart's figures by
+/// id. A selector several charts read is read once. The WASM viewer
+/// answers the same from `WasmCaptureRegistry::fidelity_batch`.
+async fn fidelity_batch_handler(
+    Query(params): Query<CaptureQuery>,
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> Response {
+    on_query_slot(&state, move |state| {
+        fidelity_batch_response(state, params.capture.as_deref(), &body).into_response()
+    })
+    .await
+}
+
+pub(super) fn fidelity_batch_response(
+    state: &AppState,
+    capture: Option<&str>,
+    body: &str,
+) -> Json<ApiResponse<Vec<dashboard::fidelity::BatchAnswer>>> {
+    let req = match dashboard::fidelity::parse_batch(body) {
+        Ok(req) => req,
+        Err(e) => return ApiResponse::err(e, "bad_data"),
+    };
+    run_query(state, capture, |data| {
+        Ok(dashboard::fidelity::batch(data, &req))
     })
 }
 

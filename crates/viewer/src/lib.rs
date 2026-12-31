@@ -910,6 +910,26 @@ impl Viewer {
         }
     }
 
+    /// The sampling fidelity of every chart of a dashboard page
+    /// (`dashboard::fidelity::batch`), as `POST /api/v1/fidelity_batch`
+    /// answers it: `request` is the JSON `BatchRequest`, the answer
+    /// `{"status":"success","data":[...]}` or an error.
+    pub fn fidelity_batch(&self, request: &str) -> String {
+        match dashboard::fidelity::parse_batch(request) {
+            Ok(req) => serde_json::json!({
+                "status": "success",
+                "data": dashboard::fidelity::batch(self.reader.as_ref(), &req),
+            })
+            .to_string(),
+            Err(e) => serde_json::json!({
+                "status": "error",
+                "error": e,
+                "errorType": "bad_data",
+            })
+            .to_string(),
+        }
+    }
+
     /// Execute a PromQL instant query.
     pub fn query(&self, query: &str, time: f64) -> String {
         match self.reader.query(query, Some(time)) {
@@ -1542,6 +1562,11 @@ impl WasmCaptureRegistry {
                 drawn_end,
             )
         })
+    }
+
+    pub fn fidelity_batch(&self, capture: &str, request: &str) -> Result<String, JsValue> {
+        self.require_slot(capture)
+            .map(|v| v.fidelity_batch(request))
     }
 
     pub fn query(&self, capture: &str, query: &str, time: f64) -> Result<String, JsValue> {

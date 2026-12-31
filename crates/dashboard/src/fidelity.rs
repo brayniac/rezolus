@@ -93,7 +93,7 @@
 use std::collections::BTreeMap;
 
 use metriken_query::{MetricsSource, QueryError, QueryOptions, QueryResult, RateMode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::combined::selector_spans;
 
@@ -404,6 +404,32 @@ pub fn fidelity(
     display: Option<Display>,
     opts: &QueryOptions,
 ) -> Result<Fidelity, QueryError> {
+    fidelity_with(
+        source,
+        query,
+        start,
+        end,
+        step,
+        display,
+        opts,
+        &mut Reads::default(),
+    )
+}
+
+/// [`fidelity`], reading each selector's instants through `reads`, which
+/// keeps them for the next call: the charts of one page read many
+/// selectors more than once (see [`batch`]).
+#[allow(clippy::too_many_arguments)]
+fn fidelity_with(
+    source: &dyn MetricsSource,
+    query: &str,
+    start: f64,
+    end: f64,
+    step: f64,
+    display: Option<Display>,
+    opts: &QueryOptions,
+    reads: &mut Reads,
+) -> Result<Fidelity, QueryError> {
     if !(step.is_finite() && step > 0.0) {
         return Err(QueryError::ParseError(format!(
             "step must be a positive number of seconds, not {step}"
@@ -415,7 +441,7 @@ pub fn fidelity(
         )));
     }
     let names = metriken_query::referenced_metrics(query)?;
-    let kinds = Kinds::of(source);
+    let kinds = reads.kinds(source);
     let mut raw = opts.clone();
     raw.rate_mode = RateMode::Raw;
     raw.eval_timestamps = None;
@@ -425,7 +451,9 @@ pub fn fidelity(
         .into_iter()
         .map(|(selector, name)| {
             let kind = kinds.kind(&name);
-            let read = read_around(source, kind, &selector, start, end, step, bounds, &raw);
+            let read = reads.get(&raw, kind, &selector, start, end, step, || {
+                read_around(source, kind, &selector, start, end, step, bounds, &raw)
+            });
             let instants = read
                 .as_ref()
                 .map(|r| r.instants.clone())
@@ -746,6 +774,166 @@ pub fn error_type(e: &QueryError) -> &'static str {
         QueryError::EvaluationError(_) => "execution",
         QueryError::Unsupported(_) => "unsupported",
         QueryError::MetricNotFound(_) => "not_found",
+    }
+}
+
+/// The most charts one [`batch`] request may hold. A built-in section has
+/// at most about 120 plots (the cgroups section).
+pub const MAX_BATCH: usize = 1024;
+
+/// The charts of one dashboard page, judged together by [`batch`]: the
+/// page's shared range and step, and each chart's query with what it was
+/// fetched with. Both viewers parse it with [`parse_batch`] (the server
+/// from `POST /api/v1/fidelity_batch`, the WASM viewer from
+/// `fidelity_batch`).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct BatchRequest {
+    /// The part of the page in view, and its step (seconds).
+    pub start: f64,
+    pub end: f64,
+    pub step: f64,
+    pub charts: Vec<BatchChart>,
+}
+
+/// One chart of a [`BatchRequest`]: the parameters of `/api/v1/fidelity`
+/// for it, with `start`, `end` and `step` given only where they differ from
+/// the page's (a per-entity heatmap of a rate is fetched at a coarser step).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct BatchChart {
+    /// The chart's id, returned with its answer.
+    pub id: String,
+    pub query: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub points: Option<usize>,
+    #[serde(default)]
+    pub rate_mode: Option<String>,
+    #[serde(default)]
+    pub start: Option<f64>,
+    #[serde(default)]
+    pub end: Option<f64>,
+    #[serde(default)]
+    pub step: Option<f64>,
+    #[serde(default)]
+    pub drawn_start: Option<f64>,
+    #[serde(default)]
+    pub drawn_end: Option<f64>,
+}
+
+/// One chart's answer in a [`batch`]: what `/api/v1/fidelity` answers for
+/// it, with its id.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BatchAnswer {
+    pub id: String,
+    /// `success` or `error`.
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Fidelity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(rename = "errorType", skip_serializing_if = "Option::is_none")]
+    pub error_type: Option<&'static str>,
+}
+
+/// A [`BatchRequest`] from its JSON; the error is a message for a
+/// `bad_data` answer. More than [`MAX_BATCH`] charts are refused.
+pub fn parse_batch(body: &str) -> Result<BatchRequest, String> {
+    let req: BatchRequest =
+        serde_json::from_str(body).map_err(|e| format!("invalid fidelity batch: {e}"))?;
+    if req.charts.len() > MAX_BATCH {
+        return Err(format!(
+            "a fidelity batch holds at most {MAX_BATCH} charts, not {}",
+            req.charts.len()
+        ));
+    }
+    Ok(req)
+}
+
+/// The [`fidelity`] of each chart of `req`, in order. A selector read by
+/// several charts over the same range, step and scope is read once, so a
+/// page costs about one read per distinct selector. A chart whose request
+/// is bad (a scope that does not parse, a query that does not) has an
+/// error answer; the others are judged.
+pub fn batch(source: &dyn MetricsSource, req: &BatchRequest) -> Vec<BatchAnswer> {
+    let mut reads = Reads::default();
+    req.charts
+        .iter()
+        .map(|c| {
+            let start = c.start.unwrap_or(req.start);
+            let end = c.end.unwrap_or(req.end);
+            let step = c.step.unwrap_or(req.step);
+            let answer =
+                crate::display_wire::query_options(c.rate_mode.as_deref(), c.scope.as_deref())
+                    .map_err(|e| (format!("invalid scope: {e}"), "bad_data"))
+                    .and_then(|opts| {
+                        fidelity_with(
+                            source,
+                            &c.query,
+                            start,
+                            end,
+                            step,
+                            display(c.points, start, end, c.drawn_start, c.drawn_end),
+                            &opts,
+                            &mut reads,
+                        )
+                        .map_err(|e| (e.to_string(), error_type(&e)))
+                    });
+            match answer {
+                Ok(f) => BatchAnswer {
+                    id: c.id.clone(),
+                    status: "success",
+                    data: Some(f),
+                    error: None,
+                    error_type: None,
+                },
+                Err((error, kind)) => BatchAnswer {
+                    id: c.id.clone(),
+                    status: "error",
+                    data: None,
+                    error: Some(error),
+                    error_type: Some(kind),
+                },
+            }
+        })
+        .collect()
+}
+
+/// The instants each selector was read at, kept across the charts of one
+/// [`batch`] (and the name listings, which every chart consults). Keyed by
+/// everything a read depends on: the raw query options (scope included),
+/// the selector, its kind, the range and the step.
+#[derive(Default)]
+struct Reads {
+    kinds: Option<std::sync::Arc<Kinds>>,
+    read: std::collections::HashMap<(String, String, &'static str, [u64; 3]), Option<Read>>,
+}
+
+impl Reads {
+    fn kinds(&mut self, source: &dyn MetricsSource) -> std::sync::Arc<Kinds> {
+        self.kinds
+            .get_or_insert_with(|| std::sync::Arc::new(Kinds::of(source)))
+            .clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get(
+        &mut self,
+        raw: &QueryOptions,
+        kind: &'static str,
+        selector: &str,
+        start: f64,
+        end: f64,
+        step: f64,
+        read: impl FnOnce() -> Option<Read>,
+    ) -> Option<Read> {
+        let key = (
+            format!("{raw:?}"),
+            selector.to_string(),
+            kind,
+            [start.to_bits(), end.to_bits(), step.to_bits()],
+        );
+        self.read.entry(key).or_insert_with(read).clone()
     }
 }
 
