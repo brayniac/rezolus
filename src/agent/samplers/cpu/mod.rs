@@ -6,6 +6,13 @@ mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 
+// The program selection of the Linux cpu_usage sampler, platform-independent,
+// so its tests run on every platform.
+#[cfg(all(test, not(target_os = "linux")))]
+mod usage_programs {
+    include!("./linux/usage/programs.rs");
+}
+
 #[cfg(not(target_os = "linux"))]
 pub mod stats {
     mod cores {

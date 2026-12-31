@@ -1113,13 +1113,15 @@ static __always_inline void retire_task(struct task_struct* task, bool btf, u32 
  * function's return value to do_exit, which is not an exit status (-EINTR
  * would read as a signal).
  */
-static __always_inline void count_exit(u64* ctx, struct task_struct* task, bool btf) {
+// `group_dead_arg`: the tracepoint's group_dead, read only with
+// exit_group_dead_arg set.
+static __always_inline void count_exit(struct task_struct* task, bool btf, bool group_dead_arg) {
     if (BPF_CORE_READ(task, flags) & PF_KTHREAD)
         return;
 
     bool group_dead;
     if (exit_group_dead_arg)
-        group_dead = (bool)ctx[1];
+        group_dead = group_dead_arg;
     else
         group_dead = BPF_CORE_READ(task, signal, live.counter) == 0;
 
@@ -1164,11 +1166,9 @@ static __always_inline void count_exit(u64* ctx, struct task_struct* task, bool 
         cgroup_count_exit(cgroup_id, cause);
 }
 
-static __always_inline int account__sched_process_exit(u64* ctx, bool btf) {
-    /* TP_PROTO(struct task_struct *p), and from 6.16 (p, bool group_dead) */
-    struct task_struct* task = (struct task_struct*)ctx[0];
-
-    count_exit(ctx, task, btf);
+static __always_inline int account__sched_process_exit(struct task_struct* task, bool btf,
+                                                       bool group_dead_arg) {
+    count_exit(task, btf, group_dead_arg);
 
     u32 pid = BTF_READ(btf, task, pid);
     if (pid == 0 || pid >= MAX_PID)
@@ -1257,10 +1257,8 @@ static __always_inline int account__sched_process_exit(u64* ctx, bool btf) {
  * when it started after attach_ns, and the exec'd thread's baselines are
  * copied from the new task's slot.
  */
-static __always_inline int account__sched_process_exec(u64* ctx, bool btf) {
-    /* TP_PROTO(struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm) */
-    struct task_struct* task = (struct task_struct*)ctx[0];
-    u32 old_pid = (u32)ctx[1];
+static __always_inline int account__sched_process_exec(struct task_struct* task, bool btf,
+                                                       u32 old_pid) {
 
     // Every successful exec, before the return below for one from the leader.
     u32 cpu = bpf_get_smp_processor_id();
@@ -1472,24 +1470,108 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
     return 0;
 }
 
+/*
+ * Process exit and exec: which program runs them
+ *
+ * The classic tracepoint programs (`_tp`) are loaded on every kernel where
+ * tracefs lists the event; the tp_btf twin (kernel BTF) or the raw_tp twin
+ * only where it does not (`lifecycle_programs` in programs.rs).
+ *
+ * From 7.0 a tracepoint calls its probes under SRCU with preemption enabled,
+ * and a tp_btf or raw_tp program runs with only migration disabled, behind a
+ * per-program, per-CPU recursion count (7.0 kernel/trace/bpf_trace.c:2079).
+ * A run preempted while it holds the count makes every other run of that
+ * program on that CPU a skip, counted in recursion_misses, until the
+ * preempted task runs again. A skipped exit is not folded into the exited
+ * totals, its process exit is not counted, and its slot keeps its labels
+ * until userspace's sweep. The perf path that runs a classic program disables
+ * preemption around it on every kernel (7.0 include/trace/perf.h:74), so
+ * that skip cannot happen there. No kernel feature says which of the two a
+ * kernel does, so the classic programs are used before 7.0 too.
+ *
+ * In exchange, a classic program shares the per-CPU bpf_prog_active guard
+ * (trace_call_bpf) with every kprobe, classic tracepoint and perf_event
+ * program on the host, whoever loaded it:
+ *
+ * - An exit or exec is skipped when the guard is already held on its CPU.
+ *   These hooks run in process context, so the holder cannot be a program
+ *   they interrupted; it is a user-space bpf() map operation, which raises
+ *   the guard with only migration disabled (bpf_disable_instrumentation) and
+ *   can be preempted on a preemptible kernel. An exit or exec that runs on
+ *   that CPU before the operation resumes is skipped.
+ *
+ * - While one of these programs runs, an interrupt on its CPU may run
+ *   pending softirqs on its way out. Any classic or kprobe program in them,
+ *   softirq_enter and softirq_exit below among them, finds the guard held and
+ *   is skipped. Both are skipped for the same softirq, so its count and its
+ *   time are lost rather than misattributed. So is a tick's
+ *   cpuacct_account_field where the kprobe twin is loaded.
+ *
+ * Both exposures last at most one run. Neither program has a loop or calls a
+ * subprogram: the longest path through the exit program is 1,110 BPF
+ * instructions with 123 helper calls, and through the exec program 1,481
+ * with 169, most of them bpf_probe_read_kernel. That is a few microseconds
+ * (estimated, not measured); the usual path, with per-task and per-process
+ * attribution off, is much shorter.
+ *
+ * The exiting or exec'ing task is current at both call sites on every kernel
+ * from 5.8 (do_exit's tsk = current; exec_binprm passes current), so the
+ * classic programs take it from bpf_get_current_task() and read it as the
+ * raw_tp twins do. The record carries group_dead (6.16+, added with the
+ * argument) and old_pid (5.8+).
+ */
+
+// The sched_process_exit record from 6.16, which added group_dead to it and
+// to the tracepoint's arguments together. Read only with exit_group_dead_arg.
+struct trace_event_raw_sched_process_exit___group_dead {
+    struct trace_entry ent;
+    char comm[16];
+    pid_t pid;
+    int prio;
+    bool group_dead;
+} __attribute__((preserve_access_index));
+
+SEC("tracepoint/sched/sched_process_exit")
+int handle__sched_process_exit_tp(struct trace_event_raw_sched_process_exit___group_dead* args) {
+    struct task_struct* task = (struct task_struct*)bpf_get_current_task();
+    bool group_dead = false;
+    if (exit_group_dead_arg)
+        group_dead = args->group_dead;
+    return account__sched_process_exit(task, false, group_dead);
+}
+
+/* TP_PROTO(struct task_struct *p), and from 6.16 (p, bool group_dead) */
 SEC("tp_btf/sched_process_exit")
 int handle__sched_process_exit_btf(u64* ctx) {
-    return account__sched_process_exit(ctx, true);
+    bool group_dead = false;
+    if (exit_group_dead_arg)
+        group_dead = (bool)ctx[1];
+    return account__sched_process_exit((struct task_struct*)ctx[0], true, group_dead);
 }
 
 SEC("raw_tp/sched_process_exit")
 int handle__sched_process_exit_raw(u64* ctx) {
-    return account__sched_process_exit(ctx, false);
+    bool group_dead = false;
+    if (exit_group_dead_arg)
+        group_dead = (bool)ctx[1];
+    return account__sched_process_exit((struct task_struct*)ctx[0], false, group_dead);
 }
 
+SEC("tracepoint/sched/sched_process_exec")
+int handle__sched_process_exec_tp(struct trace_event_raw_sched_process_exec* args) {
+    struct task_struct* task = (struct task_struct*)bpf_get_current_task();
+    return account__sched_process_exec(task, false, (u32)args->old_pid);
+}
+
+/* TP_PROTO(struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm) */
 SEC("tp_btf/sched_process_exec")
 int handle__sched_process_exec_btf(u64* ctx) {
-    return account__sched_process_exec(ctx, true);
+    return account__sched_process_exec((struct task_struct*)ctx[0], true, (u32)ctx[1]);
 }
 
 SEC("raw_tp/sched_process_exec")
 int handle__sched_process_exec_raw(u64* ctx) {
-    return account__sched_process_exec(ctx, false);
+    return account__sched_process_exec((struct task_struct*)ctx[0], false, (u32)ctx[1]);
 }
 
 char LICENSE[] SEC("license") = "GPL";

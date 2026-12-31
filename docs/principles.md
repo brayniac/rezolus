@@ -157,6 +157,17 @@ the skips per program as `rezolus_bpf_recursion_misses` (see
 `docs/metrics.md`, "BPF program statistics"); a sampler whose hot hook shows
 misses there undercounts.
 
+Where a skip costs more than a count, the classic `tracepoint` can rank above
+`tp_btf`: the perf path runs it with preemption off on every kernel. The
+`cpu_usage` sampler's `sched_process_exit` and `sched_process_exec` programs
+are classic, on every kernel where tracefs lists the events, since a skipped
+exit loses the thread's CPU time from the exited totals and leaves its series
+labelled until the next sweep, and these hooks are rare enough that the
+classic path's extra cost per event does not matter. The preemptible kernels
+cannot be detected (the change is in inline tracepoint macros), so this is
+not gated on them. The classic program's shared guard is the price; the
+comment above those programs in `cpu/linux/usage/mod.bpf.c` describes it.
+
 **How to apply.**
 - New samplers default to the highest-preference attach the target supports.
 - Latency-style samplers prefer `fexit` to collapse the entry/exit pair into

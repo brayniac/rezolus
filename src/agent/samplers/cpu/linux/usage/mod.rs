@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 pub(super) mod isolation;
 mod process_table;
+mod programs;
 mod stats;
 
 use stats::*;
@@ -557,28 +558,25 @@ fn init(config: Arc<Config>) -> SamplerResult {
         }
     );
 
-    // BTF present: the tp_btf twin of each tracepoint program, else its
-    // raw_tp twin. cpuacct_account_field: the fentry twin (cheaper dispatch)
-    // where fentry can attach to it (`kernel_can_fentry`), else the kprobe.
-    // task_rename relabels per-task and per-process series, so neither twin
-    // loads without task_attribution or process_attribution.
-    let mut disabled = vec![
-        if btf {
-            "handle__sched_process_exit_raw"
-        } else {
-            "handle__sched_process_exit_btf"
-        },
-        if btf {
-            "handle__sched_process_exec_raw"
-        } else {
-            "handle__sched_process_exec_btf"
-        },
-        if fentry {
-            "cpuacct_account_field_kprobe"
-        } else {
-            "cpuacct_account_field_fentry"
-        },
-    ];
+    // Exit and exec: the classic tracepoint programs wherever tracefs lists
+    // the events, else the tp_btf twin with BTF, else the raw_tp twin (see
+    // programs.rs). The other tracepoint programs: the tp_btf twin with BTF,
+    // else the raw_tp twin. cpuacct_account_field: the fentry twin (cheaper
+    // dispatch) where fentry can attach to it (`kernel_can_fentry`), else the
+    // kprobe. task_rename relabels per-task and per-process series, so
+    // neither twin loads without task_attribution or process_attribution.
+    let lifecycle_kernel = programs::Kernel {
+        classic: programs::classic_tracepoints_available(&programs::LIFECYCLE_EVENTS),
+        btf,
+    };
+    let (exit_program, exec_program) = programs::lifecycle_programs(lifecycle_kernel);
+    debug!("{NAME}: process exit by {exit_program}, exec by {exec_program}");
+    let mut disabled = programs::unused_lifecycle_programs(lifecycle_kernel);
+    disabled.push(if fentry {
+        "cpuacct_account_field_kprobe"
+    } else {
+        "cpuacct_account_field_fentry"
+    });
     if !task_attribution && !process_attribution {
         disabled.extend(["handle__task_rename_btf", "handle__task_rename_raw"]);
     } else if btf {
@@ -796,6 +794,14 @@ impl OpenSkelExt for ModSkel<'_> {
         debug!(
             "{NAME} cpuacct_account_field_kprobe() BPF instruction count: {}",
             self.progs.cpuacct_account_field_kprobe.insn_cnt()
+        );
+        debug!(
+            "{NAME} handle__sched_process_exit_tp() BPF instruction count: {}",
+            self.progs.handle__sched_process_exit_tp.insn_cnt()
+        );
+        debug!(
+            "{NAME} handle__sched_process_exec_tp() BPF instruction count: {}",
+            self.progs.handle__sched_process_exec_tp.insn_cnt()
         );
         debug!(
             "{NAME} handle__sched_process_exit_btf() BPF instruction count: {}",
