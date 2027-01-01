@@ -244,3 +244,52 @@ test('drop and dropWhere forget a page\'s answer and abort one on its way; leave
     await flush();
     assert.equal(sent.length, 6);
 });
+
+test('entering a page whose request is on its way does not abort that request', async () => {
+    const sent = [];
+    const aborts = [];
+    const pending = [];
+    const pf = new PageFidelity((body, signal) => {
+        sent.push(body);
+        return new Promise((resolve, reject) => {
+            pending.push(() => resolve({
+                status: 'success', data: body.charts.map((c) => ({ id: c.id, status: 'success', data: degraded })),
+            }));
+            signal?.addEventListener('abort', () => {
+                aborts.push(body);
+                reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            });
+        });
+    });
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+    pf.request('/cpu', [{ id: 'd', params: params('slow') }]);
+    await flush();
+    pf.leave('/cpu');
+    assert.equal(aborts.length, 0, 'the page entered keeps its request');
+    assert.ok(pf.pages.has('/cpu'));
+    pending.shift()();
+    await flush();
+    assert.equal(pf.get('/cpu', 'd').verdict, 'degraded');
+    assert.equal(sent.length, 1);
+});
+
+test('an answer that arrives after its page was dropped leaves no verdict, even when the request ignored its abort', async () => {
+    let resolveLate = null;
+    let changes = 0;
+    // A transport that never looks at its signal.
+    const pf = new PageFidelity((body) => new Promise((resolve) => {
+        resolveLate = () => resolve({
+            status: 'success', data: body.charts.map((c) => ({ id: c.id, status: 'success', data: degraded })),
+        });
+    }), () => { changes += 1; });
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+    const done = pf.request('/cpu', [{ id: 'd', params: params('slow') }]);
+    await flush();
+    pf.drop('/cpu');
+    resolveLate();
+    await done;
+    await flush();
+    assert.equal(pf.get('/cpu', 'd'), null, 'no verdict for a page dropped before its answer');
+    assert.equal(pf.pages.has('/cpu'), false);
+    assert.equal(changes, 0, 'nothing is redrawn for it');
+});

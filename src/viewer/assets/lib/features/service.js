@@ -119,7 +119,8 @@ const createServiceRoutes = (deps) => {
         withSharedSections,
         getDefaultRoute,
         // Called with the section key when a cached service page is
-        // entered (the dashboard asks about its charts' fidelity).
+        // entered (the dashboard fetches its charts again when they were
+        // fetched for another window, and asks about their fidelity).
         onEnterCached = () => {},
     } = deps;
     const readCompareMode = () => (typeof getCompareMode === 'function' ? !!getCompareMode() : false);

@@ -190,7 +190,7 @@ export const render = (view) => {
     // The section's SHOW HEATMAPS / SHOW PERCENTILES button.
     const heatmapButton = page.find((n) => n.tag === 'button.section-action-btn'
         && /HEATMAPS|PERCENTILES/.test(String(n.children)));
-    return { drawn, topNav, groups, heatmapButton };
+    return { drawn, topNav, groups, heatmapButton, page };
 };
 export const markers = (drawn) => drawn.filter((n) => n.tag === 'a.chart-fidelity-marker');
 export const markedIds = (drawn) => markers(drawn).map((n) => decodeURIComponent(n.attrs.href.split('/chart/')[1]));

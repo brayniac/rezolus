@@ -367,6 +367,8 @@ const clearViewerCaches = () => {
     invalidateLoads();
     heatmapDataCache.clear();
     chartsState.clear();
+    abortEntryRefetches();
+    refetchesInPlace.clear();
     clearCaptureMemo();
     clearCgroupGroups();
 };
@@ -427,6 +429,64 @@ const pageFidelity = new PageFidelity(
     () => m.redraw(),
 );
 
+// The window a section's charts are fetched for: the range override and the
+// step. A zoom refetches only the page shown, so a cached page may hold
+// charts of another window; entering it fetches them again
+// (enterCachedSection).
+const currentWindowKey = () => {
+    const r = getRangeOverride();
+    return JSON.stringify([r ? r.start : null, r ? r.end : null, getStepOverride() ?? null]);
+};
+// Cached section body -> the window key its charts were fetched for. A body
+// with no entry (seeded by a shell) is taken as fetched for the current one.
+const fetchedWindows = new WeakMap();
+const noteFetchedWindow = (data, key) => {
+    if (data && typeof data === 'object') fetchedWindows.set(data, key);
+};
+const fetchedForCurrentWindow = (data) => !fetchedWindows.has(data)
+    || fetchedWindows.get(data) === currentWindowKey();
+
+// Section -> token while its charts are fetched again in place for a new
+// window (refetchSectionInPlace). Until that ends its charts are a mix of
+// two windows: the page is not asked about, and entering it starts no
+// second fetch.
+const refetchesInPlace = new Map();
+
+// Section -> AbortController of the in-place fetch entering a stale cached
+// page started (enterCachedSection). A new window or step aborts them.
+const entryRefetches = new Map();
+const abortEntryRefetches = () => {
+    for (const controller of entryRefetches.values()) controller.abort();
+    entryRefetches.clear();
+};
+
+// A cached page being entered (`section`, at `route`). When its charts were
+// fetched for another window than the current one (a zoom, or its reset,
+// made on another page), they are fetched again in place and the page is
+// asked about once they are in; otherwise it is asked about now (nothing is
+// sent when the charts are as they were for the last request). Nothing is
+// started for a page whose in-place fetch is still running: that fetch asks
+// when it ends. Returns true when a fetch was started.
+const enterCachedSection = (section, route = `/${section}`) => {
+    if (refetchesInPlace.has(section)) return false;
+    const data = sectionResponseCache[section];
+    if (data && !liveMode && !following && !fetchedForCurrentWindow(data)) {
+        entryRefetches.get(section)?.abort();
+        const controller = new AbortController();
+        entryRefetches.set(section, controller);
+        const gen = _drillGen;
+        const isStale = () => controller.signal.aborted || gen !== _drillGen;
+        refetchSectionInPlace(section, route, { signal: controller.signal, isStale })
+            .catch(() => {})
+            .finally(() => {
+                if (entryRefetches.get(section) === controller) entryRefetches.delete(section);
+            });
+        return true;
+    }
+    requestPageFidelity(section, { shown: true }).catch(() => {});
+    return false;
+};
+
 // Whether a chart has a series to draw (the Group draws no other).
 const plotDrawn = (plot) => Array.isArray(plot.data)
     && plot.data.some((series) => Array.isArray(series) && series.length > 0);
@@ -443,7 +503,9 @@ const plotDrawn = (plot) => Array.isArray(plot.data)
 // still names the last one). Not for a page not shown, a comparison
 // (the markers would describe the baseline alone), a live or followed
 // recording (its range moves on each poll), or the cgroups page, whose
-// charts have no header.
+// charts have no header. Nor for a page whose charts are being fetched
+// again for a new window, or were fetched for another window than the
+// current one: the verdicts would describe a window nobody is shown.
 const requestPageFidelity = async (section, { shown = false } = {}) => {
     const route = `/${section}`;
     const isShown = () => shown || m.route.get() === route;
@@ -451,8 +513,11 @@ const requestPageFidelity = async (section, { shown = false } = {}) => {
     if (!isShown() || baseRoute(route) === '/cgroups') return;
     const data = sectionResponseCache[section];
     if (!data || !Array.isArray(data.groups)) return;
+    const current = () => sectionResponseCache[section] === data
+        && !refetchesInPlace.has(section) && fetchedForCurrentWindow(data);
+    if (!current()) return;
     const meta = await currentMetadata().catch(() => null);
-    if (!meta || !isShown() || sectionResponseCache[section] !== data) return;
+    if (!meta || !isShown() || !current()) return;
     const opts = {
         sectionRoute: route,
         activeCgroupPattern,
@@ -603,6 +668,7 @@ const fetchSection = async (section, { cgroupPattern = activeCgroupPattern, earl
     // histogram charts show as loading until theirs land. Compare mode
     // waits for every chart: each fetches its experiment when it mounts.
     const selection = typeof cgroupPattern === 'function' ? await cgroupPattern(data) : cgroupPattern;
+    const fetchedWindow = currentWindowKey();
     const processedData = await processDashboardData(data, selection, `/${section}`, {
         onPrimary: (!early || compareMode) ? null : (partial) => {
             if (!current()) return;
@@ -612,6 +678,7 @@ const fetchSection = async (section, { cgroupPattern = activeCgroupPattern, earl
     });
     if (!current()) return processedData;
     const cached = cacheSectionResponse(section, processedData);
+    noteFetchedWindow(cached, fetchedWindow);
     requestPageFidelity(section).catch(() => {});
 
     // A link range still waiting for the recording's extent: clamp it now
@@ -686,28 +753,37 @@ let _zoomRefetchTimer = null;
 let _drillController = null;
 let _drillGen = 0;
 
-// Re-run the current section's queries for the new window WITHOUT deleting the
+// Re-run a section's queries for the current window WITHOUT deleting the
 // section cache. reloadCurrentSection() deletes the cache, which drops the
 // view's data and flashes the loading page while the whole section (spec + all
 // queries) re-fetches. Here the charts stay on screen and each one updates in
 // place as its own query lands (progressive render), so a zoom feels live even
-// when the slower histogram queries take a moment.
-const refetchCurrentSectionInPlace = async ({ signal, isStale } = {}) => {
-    const currentRoute = m.route.get();
-    if (!currentRoute) return;
-    const section = currentRoute.replace(/^\//, '');
+// when the slower histogram queries take a moment. `route` is the page's
+// route: the current one for a zoom, the one being entered for a cached page
+// fetched for another window (enterCachedSection), which is redrawn the
+// usual way rather than synchronously. While it runs the section is in
+// refetchesInPlace; once its charts are in it is noted as fetched for the
+// window it started with, and asked about.
+const refetchSectionInPlace = async (section, route, { signal, isStale, sync = false } = {}) => {
+    if (!section) return;
     // A load replaced while waiting (a step change) is waited for too.
-    while (section && sectionLoads.has(section)) {
+    while (sectionLoads.has(section)) {
         await sectionLoadSettled(section);
         if (isStale && isStale()) return;
     }
-    const data = section && sectionResponseCache[section];
+    const data = sectionResponseCache[section];
     // No cached section yet (shouldn't happen from a zoom) → fall back to the
     // full reload path rather than silently doing nothing.
-    if (!data) { await reloadCurrentSection(); return; }
+    if (!data) {
+        if (m.route.get() === route) await reloadCurrentSection();
+        return;
+    }
+    const token = {};
+    refetchesInPlace.set(section, token);
+    const fetchedWindow = currentWindowKey();
     // The page's charts are about to show the window: their last verdicts
     // describe the range they showed before.
-    pageFidelity.drop(currentRoute);
+    pageFidelity.drop(route);
     try {
         // Refetch the line/scatter display data and — in heatmap mode — the
         // bucket heatmaps for the same window, concurrently. Both fetch paths
@@ -715,18 +791,24 @@ const refetchCurrentSectionInPlace = async ({ signal, isStale } = {}) => {
         // The heatmap refetch writes the cache WITHOUT flipping heatmapLoading,
         // so the current (coarse) heatmap stays visible until the crisp window
         // data lands rather than flashing the section's LOADING state.
-        const jobs = [processDashboardData(data, activeCgroupPattern, currentRoute, { isStale, signal })];
+        const jobs = [processDashboardData(data, activeCgroupPattern, route, { isStale, signal })];
         if (heatmapEnabled && Array.isArray(data.groups)) {
             jobs.push(
                 fetchHeatmapsForGroups(data.groups)
                     // Drop a superseded window's heatmaps: a newer zoom owns the cache.
-                    .then((hd) => { if (!(isStale && isStale())) heatmapDataCache.set(currentRoute, hd); })
+                    .then((hd) => { if (!(isStale && isStale())) heatmapDataCache.set(route, hd); })
                     .catch((e) => console.error('Heatmap window refetch failed:', e)),
             );
         }
         await Promise.all(jobs);
-        if (isStale && isStale()) return;
+        if ((isStale && isStale()) || refetchesInPlace.get(section) !== token) return;
+        refetchesInPlace.delete(section);
+        noteFetchedWindow(data, fetchedWindow);
         requestPageFidelity(section).catch(() => {});
+        if (!sync) {
+            m.redraw();
+            return;
+        }
         // Synchronous redraw so the chart reconfigures run NOW, while
         // chartsState._zoomRefine is still true (applyDisplayWindow clears it
         // right after this returns). An async m.redraw() could fire after the
@@ -735,7 +817,17 @@ const refetchCurrentSectionInPlace = async ({ signal, isStale } = {}) => {
         m.redraw.sync();
     } catch (e) {
         console.error('Failed to refetch section for zoom window:', e);
+    } finally {
+        if (refetchesInPlace.get(section) === token) refetchesInPlace.delete(section);
     }
+};
+
+// The current page, refetched in place for a zoom.
+const refetchCurrentSectionInPlace = async ({ signal, isStale } = {}) => {
+    const currentRoute = m.route.get();
+    if (!currentRoute) return;
+    const section = currentRoute.replace(/^\//, '');
+    await refetchSectionInPlace(section, currentRoute, { signal, isStale, sync: true });
 };
 
 // The one writer of the query-range override. It is the durable zoom state
@@ -835,6 +927,8 @@ const applyDisplayWindow = async (win) => {
     // Cancel any drill-down still in flight: abort its requests (true network
     // cancellation on the display fetch path) and bump the generation so any
     // response that still lands is discarded rather than clobbering this window.
+    // A cached page being fetched again for the old window is superseded too.
+    abortEntryRefetches();
     if (_drillController) _drillController.abort();
     _drillController = new AbortController();
     const signal = _drillController.signal;
@@ -977,6 +1071,8 @@ const changeGranularity = async (step) => {
     // A zoom refetch waiting on the old load is superseded too.
     if (_drillController) _drillController.abort();
     _drillGen++;
+    abortEntryRefetches();
+    refetchesInPlace.clear();
     chartsState._zoomRefine = false;
     // Route zoom clear through the observable setter so any charts
     // that are still alive at this point (explorers etc.) see the
@@ -1680,8 +1776,8 @@ const initDashboard = (config = {}) => {
             getSections: getCachedSections,
             withSharedSections: withCachedSections,
             getDefaultRoute: () => defaultRoute,
-            // A cached service page is asked about as a built-in one is.
-            onEnterCached: (section) => { requestPageFidelity(section, { shown: true }).catch(() => {}); },
+            // A cached service page is entered as a built-in one is.
+            onEnterCached: (section) => { enterCachedSection(section); },
         }),
         // Foreign-source ("simple capture") sections + their expanded single
         // charts. Unlike built-in/service sections these carry no
@@ -1854,13 +1950,15 @@ const initDashboard = (config = {}) => {
                             }
                         });
                 } else {
-                    if (heatmapEnabled && !heatmapDataCache.has(requestedPath)
+                    // Charts fetched for another window are fetched again
+                    // (heatmaps included); otherwise the page is asked
+                    // about, and nothing is sent when its charts are as
+                    // they were for the last request.
+                    const refetching = enterCachedSection(params.section);
+                    if (!refetching && heatmapEnabled && !heatmapDataCache.has(requestedPath)
                         && !sectionLoads.has(params.section)) {
                         fetchSectionHeatmapData(requestedPath, sectionResponseCache[params.section].groups);
                     }
-                    // Asked once the route is current; nothing is sent when
-                    // the charts are as they were for the last request.
-                    requestPageFidelity(params.section, { shown: true }).catch(() => {});
                 }
                 return cachedView(params.section, requestedPath);
             },
