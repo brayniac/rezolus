@@ -1472,9 +1472,14 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
 /*
  * Process exit and exec: which program runs them
  *
- * The classic tracepoint programs (`_tp`) are loaded on every kernel where
- * tracefs lists the event; the tp_btf twin (kernel BTF) or the raw_tp twin
- * only where it does not (`lifecycle_programs` in programs.rs).
+ * The classic tracepoint programs (`_tp`) are loaded from 5.16 where tracefs
+ * lists the event; the tp_btf twin (kernel BTF) or the raw_tp twin where it
+ * does not, and before 5.16 (`lifecycle_programs` in programs.rs). Before
+ * 5.16 the perf path's record buffer is 2048 bytes (5.15
+ * include/linux/trace_events.h:674), and an exec of a longer path makes the
+ * kernel warn and skip the program (5.15 kernel/trace/trace_event_perf.c:402);
+ * tracepoints there run with preemption off, so the other programs do not
+ * skip.
  *
  * From 7.0 a tracepoint calls its probes under SRCU with preemption enabled,
  * and a tp_btf or raw_tp program runs with only migration disabled, behind a
@@ -1483,10 +1488,11 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
  * program on that CPU a skip, counted in recursion_misses, until the
  * preempted task runs again. A skipped exit is not folded into the exited
  * totals, its process exit is not counted, and its slot keeps its labels
- * until userspace's sweep. The perf path that runs a classic program disables
- * preemption around it on every kernel (7.0 include/trace/perf.h:74), so
- * that skip cannot happen there. No kernel feature says which of the two a
- * kernel does, so the classic programs are used before 7.0 too.
+ * until userspace's sweep. A classic program runs with preemption off on
+ * every kernel: the tracepoint disables it before 7.0, and the perf path does
+ * from 7.0 (include/trace/perf.h:74), so that skip cannot happen there. No
+ * kernel feature says which of the two a kernel does, so the classic
+ * programs are used from 5.16, before 7.0 too.
  *
  * In exchange, a classic program shares the per-CPU bpf_prog_active guard
  * (trace_call_bpf) with every kprobe, classic tracepoint and perf_event
@@ -1494,10 +1500,11 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
  *
  * - An exit or exec is skipped when the guard is already held on its CPU.
  *   These hooks fire in process context, outside any other program of the
- *   family, so the holder is a user-space bpf() map operation, which raises
- *   the guard with only migration disabled (bpf_disable_instrumentation) and
- *   can be preempted on a preemptible kernel. An exit or exec that runs on
- *   that CPU before the operation resumes is skipped.
+ *   family, so the holder is a bpf() map operation from user space or, from
+ *   7.2, a preemptible BPF program updating a BPF_MAP_TYPE_RHASH map (7.4
+ *   kernel/bpf/hashtab.c:3152 and 3272). Both raise the guard with only
+ *   migration disabled (bpf_disable_instrumentation) and can be preempted on
+ *   a preemptible kernel.
  *
  * - While one of these programs runs, an interrupt on its CPU may run
  *   pending softirqs on its way out. Any classic or kprobe program in them,
@@ -1506,12 +1513,16 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
  *   time are lost rather than misattributed. So is a tick's
  *   cpuacct_account_field where the kprobe twin is loaded.
  *
- * Both exposures last at most one run. Neither program has a loop or calls a
- * subprogram: the longest path through the exit program is 1,110 BPF
- * instructions with 123 helper calls, and through the exec program 1,481
- * with 169, most of them bpf_probe_read_kernel. That is a few microseconds
- * (estimated, not measured); the usual path, with per-task and per-process
- * attribution off, is much shorter.
+ * The first lasts until the preempted operation runs again, which can be a
+ * scheduler slice, and skips every exit and exec on that CPU until then. The
+ * second needs an interrupt to land in a run of one of these programs, and
+ * then loses every softirq of that interrupt's pass, which can last about
+ * 2 ms (MAX_SOFTIRQ_TIME, 7.0 kernel/softirq.c:543). Neither program has a
+ * loop or calls a subprogram: the longest path through the exit program is
+ * 1,110 BPF instructions with 123 helper calls, and through the exec program
+ * 1,481 with 169, most of them bpf_probe_read_kernel. A run is estimated at
+ * a few microseconds, not measured; the usual path, with per-task and
+ * per-process attribution off, is much shorter.
  *
  * The exiting or exec'ing task is current at both call sites on every kernel
  * from 5.8 (do_exit's tsk = current; exec_binprm passes current), so the

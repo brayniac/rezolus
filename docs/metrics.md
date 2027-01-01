@@ -732,7 +732,7 @@ On kernel 7.0 and later, an exit or exec handled by a `tp_btf` or `raw_tp`
 program can be missed when many threads exit at once. This was measured on
 7.0 only, in a 4-vCPU guest under software emulation: 256 processes of six
 threads each were killed together, three times per run, and over three runs
-`process_exit` missed 0, 62 and 24 of 768 exits, with the earlier `tp_btf`
+`process_exit` missed 0, 62 and 24 of 768 exits, with the `tp_btf`
 program. In the same test, single exits, multithreaded exits and a burst ended
 by `pthread_exit` counted exactly, as did every burst on kernel 6.12. The
 likely cause, not confirmed, is that from 7.0 a tracepoint's `tp_btf` or
@@ -743,26 +743,40 @@ out of `cpu_usage_exited_tasks`, and its per-task series labelled until the
 sampler's next sweep finds it gone. `task_create` is not affected: its
 tracepoint runs with interrupts off.
 
-So exits and execs are handled by classic tracepoint programs
-(`handle__sched_process_exit_tp`, `handle__sched_process_exec_tp`), on every
-kernel, wherever tracefs lists the two events: under
+Exits and execs are handled by classic tracepoint programs
+(`handle__sched_process_exit_tp`, `handle__sched_process_exec_tp`) from Linux
+5.16, wherever tracefs lists the two events: under
 `/sys/kernel/debug/tracing` when that exists, else under
-`/sys/kernel/tracing`, where libbpf looks. The kernel runs a classic program
-with preemption off. Where tracefs does not list them, as in a container
-without it mounted, the `tp_btf` program is used with kernel BTF and the
-`raw_tp` program without, and those can miss exits on 7.0 and later as above.
-The debug log names the program used.
+`/sys/kernel/tracing`, where libbpf looks. A classic program runs with
+preemption off on every kernel: the tracepoint disables it before 7.0, and
+the perf path does from 7.0. Before 5.16 the perf path's record buffer is
+2048 bytes and an exec of a longer path would make the kernel warn and skip
+the program, so there, and where tracefs does not list the events, as in a
+container without it mounted, the `tp_btf` program is used with kernel BTF
+and the `raw_tp` program without. Before 7.0 those do not skip this way; from
+7.0 they can miss exits as above. The debug log names the program used. The
+classic programs attach through `perf_event_open`: where that is refused but
+`bpf()` is allowed, they do not attach, nothing falls back, and `cpu_usage`
+reads degraded.
 
 A classic program shares one guard per CPU with every `kprobe` and classic
 `tracepoint` program on the host. That costs two things. An exit or exec is
-skipped when a process on its CPU is preempted inside a `bpf()` map operation,
-which holds the guard. And while the exit or exec program runs, a softirq that
-an interrupt runs on that CPU is not counted in `softirq` or `softirq_time`,
-whose programs are classic too and are skipped together, nor is a tick's
-category where `cpu_usage` reads it through a kprobe. The exit program's
-longest path is about 1,100 BPF instructions and the exec program's about
-1,500, a few microseconds. Both skips are counted in
-`rezolus_bpf_recursion_misses` of the program skipped, from kernel 6.7.
+skipped while the guard is held on its CPU by a `bpf()` map operation from
+user space or, from 7.2, by a preemptible BPF program updating a
+`BPF_MAP_TYPE_RHASH` map, when that operation is preempted; this lasts until
+it runs again, which can be a scheduler slice, and skips every exit and exec
+on that CPU until then. And an interrupt that lands while the exit or exec
+program runs loses every softirq of that interrupt's pass, which can last
+about 2 ms: they are not counted in `softirq` or `softirq_time`, whose
+programs are classic too and are skipped together, nor is a tick's category
+where `cpu_usage` reads it through a kprobe. Any other kprobe or classic
+tracepoint program that runs in that softirq is skipped too, including those
+of `network_interfaces`, `tcp_retransmit`, `tcp_connect_latency` and, where
+its kprobe twin is loaded, `tcp_receive`. Neither program has a loop: the
+exit program's longest path is 1,110 BPF instructions and the exec program's
+1,481, a run estimated at a few microseconds, not measured. Both skips are
+counted in `rezolus_bpf_recursion_misses` of the program skipped, from
+kernel 6.7.
 
 On Linux, `isolated` is `true` for a CPU listed in
 `/sys/devices/system/cpu/isolated` (see [cpu_cores](#cpu_cores)) and `false`
@@ -3438,7 +3452,9 @@ There are two guards:
   by every program of those kinds (and perf event programs), Rezolus's or
   not. A run is skipped when any of them is running on the CPU, as from an
   interrupt, and also while a process on that CPU is inside a `bpf()` map
-  operation, which raises the same guard with only migration disabled.
+  operation or, from 7.2, a preemptible BPF program on it is updating a
+  `BPF_MAP_TYPE_RHASH` map; both raise the same guard with only migration
+  disabled.
 
 By attach type:
 
