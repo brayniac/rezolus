@@ -56,7 +56,7 @@ globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
 
 const app = await import('../src/viewer/assets/lib/app.js');
 const { SingleChartView } = await import('../src/viewer/assets/lib/features/explorers.js');
-const { readViewState } = await import('../src/viewer/assets/lib/ui/url_state.js');
+const { readViewState, writeViewState } = await import('../src/viewer/assets/lib/ui/url_state.js');
 
 app.bootstrapSharedSections([
     { route: '/cpu', name: 'CPU' },
@@ -86,15 +86,18 @@ const quiet = (f) => {
 };
 
 test('a section route drops contributors=1, and the next chart opens with the panel closed', () => {
+    // The view's window, which stays in the link.
+    writeViewState({ from: 10, to: 20 });
+    const held = window.location.search;
     for (const [route, params, path] of [
         ['/:section', { section: 'overview' }, '/overview'],
         ['/service/:serviceName', { serviceName: 'svc' }, '/service/svc'],
         ['/source/:sourceName', { sourceName: 'hub' }, '/source/hub'],
     ]) {
-        window.location.search = '?contributors=1&fidelity=1&from=10&to=20';
+        window.location.search = `?contributors=1&fidelity=1&${held.slice(1)}`;
         assert.ok(routes[route], route);
         quiet(() => routes[route].onmatch(params, path));
-        assert.equal(window.location.search, '?from=10&to=20', route);
+        assert.equal(window.location.search, held, route);
         assert.equal(readViewState().contributors, false, route);
         const vnode = {
             attrs: {

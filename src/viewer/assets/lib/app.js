@@ -22,7 +22,7 @@ import { ViewerApi } from './viewer_api.js';
 import { createSystemInfoView, createMetadataView, renderCgroupSection, cgroupDiscover } from './sections/section_views.js';
 import { buildTopNavAttrs, createMainComponent } from './ui/navigation.js';
 import { initTheme } from './ui/theme.js';
-import { readViewState, writeViewState, clearViewState } from './ui/url_state.js';
+import { readViewState, writeViewState, clearViewState, syncViewState } from './ui/url_state.js';
 import { captureContext, eventsFromFileMetadata } from './events/capture_events.js';
 import { isHistogramPlot } from './charts/metric_types.js';
 import { renderServiceSection, createServiceRoutes } from './features/service.js';
@@ -572,14 +572,17 @@ const requestPageFidelity = async (section, { shown = false } = {}) => {
     await pageFidelity.request(route, charts);
 };
 
-// The route table `table`, each route's onmatch first aborting the
-// fidelity request of a page being left that has no answer yet, so a page
-// the reader moved on from gives its query slot back.
-const leavingAbortsFidelity = (table) => {
+// The route table `table`, each route's onmatch first putting the view's
+// window and selections back into the address (a click or Back may have
+// dropped or replaced them, ui/url_state.js), then aborting the fidelity
+// request of a page being left that has no answer yet, so a page the reader
+// moved on from gives its query slot back.
+const onRouteChange = (table) => {
     for (const def of Object.values(table)) {
         if (typeof def.onmatch !== 'function') continue;
         const onmatch = def.onmatch;
         def.onmatch = function (params, requestedPath, ...rest) {
+            syncViewState();
             pageFidelity.leave(String(requestedPath || '').split('?')[0]);
             return onmatch.call(this, params, requestedPath, ...rest);
         };
@@ -1231,7 +1234,16 @@ const topNavAttrs = (data, sectionRoute, extra) => buildTopNavAttrs({
     range: getRangeOverride(),
     onRangeChange: (win) => { applyDisplayWindow(win).catch(() => {}); },
     onRangeReset: () => {
-        chartsState.resetAll();
+        // Not a zoom of the reader's: resetAll's zoom reset would arm the
+        // drill-down debounce, whose refetch 300 ms later would undo a
+        // zoom made in the meantime. The window is applied here.
+        _programmaticZoom = true;
+        try {
+            chartsState.resetAll();
+        } finally {
+            _programmaticZoom = false;
+        }
+        clearTimeout(_zoomRefetchTimer);
         applyDisplayWindow(null).catch(() => {});
     },
     extra: {
@@ -1758,7 +1770,7 @@ const initDashboard = (config = {}) => {
     }
 
     m.route.prefix = '#';
-    m.route(document.body, defaultRoute, leavingAbortsFidelity({
+    m.route(document.body, defaultRoute, onRouteChange({
         '/:section/chart/:chartId': {
             onmatch(params) {
                 const sectionKey = params.section;

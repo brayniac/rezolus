@@ -11,9 +11,20 @@
 // The query string and not the hash because `m.route.get()` returns the hash
 // path including any query on it, and several places parse that path by hand
 // (`route.replace(/^\//, '')`, `split('/')`); a query on the hash would turn
-// `cpu?from=` into a section key. mithril pushes fragment-only URLs
-// (`history.pushState(..., '#' + path)`), which keep the document's search
-// intact, so the query survives every route change and sidebar link.
+// `cpu?from=` into a section key.
+//
+// A route change does not keep the query by itself. mithril pushes
+// fragment-only URLs (`history.pushState(..., '#' + path)`), which resolve
+// against the document's base: the server viewer's `<base href="/">` makes
+// that `/#/cpu`, with no query. And browser Back or Forward returns to a
+// history entry whose query is what it was when that entry was left, while
+// the view keeps its present window and selections. So the keys that
+// describe the whole view (every owned key but a single chart's `time`,
+// `fidelity` and `contributors`) are held here, as last written or as the
+// page's first URL gave them, and put back into the address by
+// `syncViewState`, which the router calls on every route change, and by
+// every `writeViewState`. A single chart's keys belong to the history
+// entry: its route reads and clears them.
 //
 // This module owns only VIEW_KEYS (and `anchor.*`). Every other parameter,
 // `capture=`, `compare=`, `demo*`, `category=`, passes through untouched, in
@@ -61,6 +72,9 @@ const ANCHOR_PREFIX = 'anchor.';
 const KIND_PREFIX = 'kind:';
 
 const isOwnedKey = (k) => VIEW_KEYS.includes(k) || k.startsWith(ANCHOR_PREFIX);
+// A single chart's keys: they stay with the history entry.
+const CHART_KEYS = ['time', 'fidelity', 'contributors'];
+const isHeldKey = (k) => isOwnedKey(k) && !CHART_KEYS.includes(k);
 
 // `from`/`to`: RFC 3339 (what we write, `Date#toISOString`), or Unix seconds,
 // fractional allowed. Nanoseconds are refused on purpose: an ns-since-epoch is
@@ -258,6 +272,28 @@ export const CLEAR_PATCH = Object.freeze({
     anchors: { baseline: null, experiment: null },
 });
 
+/**
+ * `search` with the keys that describe the whole view (owned, not a single
+ * chart's) taken from `held` instead: those in `search` are removed and
+ * `held`'s appended, in `held`'s order. Every other parameter stays where
+ * it was. Returns `search` as is when its view keys already equal
+ * `held`'s, in value and order.
+ */
+export function carryViewKeys(search, held) {
+    const p = toParams(search);
+    const h = toParams(held);
+    const mine = [...p.entries()].filter(([k]) => isHeldKey(k));
+    const theirs = [...h.entries()].filter(([k]) => isHeldKey(k));
+    if (mine.length === theirs.length
+        && mine.every(([k, v], i) => k === theirs[i][0] && v === theirs[i][1])) {
+        return typeof search === 'string' ? search : '';
+    }
+    for (const k of new Set(mine.map(([k]) => k))) p.delete(k);
+    for (const [k, v] of theirs) p.append(k, v);
+    const after = p.toString();
+    return after ? `?${after}` : '';
+}
+
 /** Every owned key present in a query string, for a full clear. */
 export function ownedKeysIn(search) {
     return [...new Set([...toParams(search).keys()].filter(isOwnedKey))];
@@ -267,8 +303,37 @@ export function ownedKeysIn(search) {
 
 const hasWindow = () => typeof window !== 'undefined' && window.location && window.history;
 
+// The view keys the view holds, as a query string: null until first
+// needed, then the page's first URL's.
+let held = null;
+const heldSearch = () => {
+    if (held == null) held = hasWindow() ? carryViewKeys('', window.location.search) : '';
+    return held;
+};
+
+const replaceSearch = (next) => {
+    const url = `${window.location.pathname}${next}${window.location.hash}`;
+    try {
+        window.history.replaceState(window.history.state, '', url);
+    } catch (_) {
+        // A sandboxed document may refuse; the view is unaffected.
+    }
+};
+
 export function readViewState() {
-    return parseViewState(hasWindow() ? window.location.search : '');
+    if (!hasWindow()) return parseViewState('');
+    heldSearch();
+    return parseViewState(window.location.search);
+}
+
+// Put the held view keys back into the address after a route change (a
+// click, Back, Forward), so it names the window and selections shown. The
+// router calls it before each route's onmatch.
+export function syncViewState() {
+    if (!hasWindow()) return;
+    const cur = window.location.search;
+    const next = carryViewKeys(cur, heldSearch());
+    if (next !== cur) replaceSearch(next);
 }
 
 // `replaceState`, never `m.route.set`: the router must not re-run its
@@ -278,14 +343,10 @@ export function readViewState() {
 export function writeViewState(patch) {
     if (!hasWindow()) return;
     const cur = window.location.search;
-    const next = applyViewState(cur, patch);
+    const next = applyViewState(carryViewKeys(cur, heldSearch()), patch);
+    held = carryViewKeys('', next);
     if (next === cur) return;
-    const url = `${window.location.pathname}${next}${window.location.hash}`;
-    try {
-        window.history.replaceState(window.history.state, '', url);
-    } catch (_) {
-        // A sandboxed document may refuse; the view is unaffected.
-    }
+    replaceSearch(next);
 }
 
 export function clearViewState() {
