@@ -11,7 +11,7 @@ import { TopNav, Sidebar, countCharts, formatSize } from './ui/layout.js';
 import { collectGroupPlots, baseRoute, sectionCompares, defaultLandingRoute } from './features/group_utils.js';
 import { CpuTopology } from './features/topology.js';
 import { PageFidelity } from './features/fidelity_markers.js';
-import { executePromQLRangeQuery, currentMetadata, pinTimeRange, defaultRangeFor, applyResultToPlot, fetchHeatmapsForGroups, substituteCgroupPattern, processDashboardData, clearMetadataCache, clearDisplayTiles, setStepOverride, getStepOverride, setSelectedNode, setSelectedInstance, getSelectedNode, setSelectedGpus, getSelectedGpus, injectLabel, setDisplayMode, getDisplayMode, setRangeOverride, getRangeOverride, clampRangeToExtent, sameExtent, singleInstantNotice, nativeInterval, stepAtLeast, CAPTURE_BASELINE, CAPTURE_EXPERIMENT, listCaptures, captureMetadata, clearCaptureMemo, chartQueryParams, buildEffectiveQueries } from './data.js';
+import { executePromQLRangeQuery, currentMetadata, pinTimeRange, defaultRangeFor, applyResultToPlot, fetchHeatmapsForGroups, substituteCgroupPattern, processDashboardData, clearMetadataCache, clearDisplayTiles, setStepOverride, getStepOverride, setSelectedNode, setSelectedInstance, getSelectedNode, setSelectedGpus, getSelectedGpus, injectLabel, setDisplayMode, getDisplayMode, setRangeOverride, getRangeOverride, clampRangeToExtent, sameExtent, singleInstantNotice, nativeInterval, stepAtLeast, CAPTURE_BASELINE, CAPTURE_EXPERIMENT, listCaptures, captureMetadata, clearCaptureMemo, chartQueryParams, buildEffectiveQueries, setFullWidthBudget } from './data.js';
 
 // Opt line-ish charts into display (boxplot decimation) mode: they fetch the
 // decimated boxplot binary instead of the full native-resolution JSON matrix.
@@ -299,6 +299,7 @@ const attachExperiment = async (file) => {
     experimentAlias = expMeta?.data?.alias || null;
     experimentAttached = true;
     compareMode = true;
+    setFullWidthBudget(true);
     refreshCompareCaptures();
     warnSingleInstant();
 
@@ -332,6 +333,7 @@ const detachExperiment = async () => {
     experimentAlias = null;
     experimentAttached = false;
     compareMode = false;
+    setFullWidthBudget(false);
     compareCaptures = [];
     // A fill still in flight from the compare session that just ended must
     // not repopulate the context or write anchors after this clear.
@@ -1489,6 +1491,7 @@ const initDashboard = (config = {}) => {
     // Compare-mode initial state (supplied by bootstrap when /api/v1/mode
     // reported compare_mode=true).
     compareMode = config.compareMode === true;
+    setFullWidthBudget(compareMode);
     experimentAttached = compareMode;
     refreshCompareCaptures();
     reportMode = config.reportMode === true;

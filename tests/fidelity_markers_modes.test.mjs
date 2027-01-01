@@ -66,3 +66,17 @@ test('a comparison\'s charts have no marker, even with a verdict at hand', async
     assert.ok(drawn.some((n) => n.tag === 'div.chart-header'), 'the charts are drawn');
     assert.deepEqual(markedIds(drawn), []);
 });
+
+test('a comparison fetches at a full-width budget, the dashboard otherwise at a half-width one', async () => {
+    const { pixelBudget } = await import('../src/viewer/assets/lib/data.js');
+    const saved = window.innerWidth;
+    window.innerWidth = 1440;
+    try {
+        init({ compareMode: true });
+        assert.equal(pixelBudget() / 4, 300, 'a comparison at 1440px: 300 points a chart');
+        init({});
+        assert.equal(Math.round(pixelBudget() / 4), 148, 'outside one: 148');
+    } finally {
+        window.innerWidth = saved;
+    }
+});

@@ -249,13 +249,18 @@ export const getDisplayMode = () => _displayMode;
 
 // Column budget for histogram bucket heatmaps, about one per CSS pixel of a
 // chart cell; `displayBudget` divides it by `BUCKET_PX` for display series.
-// It is the width of a half-width chart cell as the layout gives it for the
-// viewport's width, computed rather than measured: a measured cell exists
-// only once a page is laid out (so a page opened by a link would fetch at
-// another budget than the same page reached from another), and the first
-// cell of a page may be full-width. Every fetch at one window width then
-// uses one budget, the dashboard's and the expanded chart's alike, so the
-// expanded chart's Fidelity panel judges what the dashboard judged.
+// It is the width of a chart cell as the layout gives it for the viewport's
+// width, computed rather than measured: a measured cell exists only once a
+// page is laid out (so a page opened by a link would fetch at another budget
+// than the same page reached from another), and the first cell of a page may
+// be full-width. Outside a comparison it is a half-width cell's, for every
+// chart, full-width ones included; in a comparison, where every chart that
+// compares is full-width and none has a fidelity marker, a full-width cell's
+// (setFullWidthBudget). Every fetch at one window width then uses one budget,
+// the dashboard's and the expanded chart's alike, so the expanded chart's
+// Fidelity panel judges what the dashboard judged. The window being resized
+// does not fetch again: until a page is fetched again, its charts (and their
+// markers) are as fetched at the earlier width.
 // devicePixelRatio is intentionally NOT applied: sub-CSS-pixel detail isn't
 // distinguishable in the envelope, and multiplying by it was over-fetching
 // ~4× on half-width retina charts. The upper clamp also caps the histogram
@@ -270,20 +275,29 @@ const SIDEBAR_PX = 180;
 const PADDING_PX = 24;
 const NARROW_PADDING_PX = 12;
 const COLUMN_GAP_PX = 32;
-export const chartCellWidth = (viewport) => {
-    if (viewport >= 1200) return (viewport - SIDEBAR_PX - 2 * PADDING_PX - COLUMN_GAP_PX) / 2;
+// The width of a half-width chart cell at `viewport` px, or with `full` a
+// full-width one's (the two are one below 1200px, a single column).
+export const chartCellWidth = (viewport, { full = false } = {}) => {
+    if (viewport >= 1200) {
+        const row = viewport - SIDEBAR_PX - 2 * PADDING_PX;
+        return full ? row : (row - COLUMN_GAP_PX) / 2;
+    }
     if (viewport >= 768) return viewport - SIDEBAR_PX - 2 * PADDING_PX;
     return viewport - 2 * NARROW_PADDING_PX;
 };
+// Whether fetches take a full-width cell's budget: set by the dashboard
+// while it shows a comparison.
+let _fullWidthBudget = false;
+export const setFullWidthBudget = (on) => { _fullWidthBudget = !!on; };
 export const pixelBudget = () => {
     if (typeof window === 'undefined') return 500;
-    const w = chartCellWidth(window.innerWidth || 1000);
+    const w = chartCellWidth(window.innerWidth || 1000, { full: _fullWidthBudget });
     return Math.max(BUDGET_MIN, Math.min(BUDGET_MAX, Math.round(w)));
 };
 
 // Buckets per chart for a display fetch: about one per BUCKET_PX of the
-// chart's width (measured width clamped to BUDGET_MIN..BUDGET_MAX px), so 75
-// to 300. The server rounds the bucket width up to a round width (see
+// chart's width (the computed cell width clamped to BUDGET_MIN..BUDGET_MAX
+// px), so 75 to 300. The server rounds the bucket width up to a round width (see
 // `niceSecs`), so a whole 9.6-hour recording on a half-width chart (a budget
 // of about 200) is drawn in 5-minute buckets, each a median with its band and
 // envelope. A window holding no more samples than the budget comes back at
@@ -417,9 +431,9 @@ const servedTileFetch = (key) => {
 // it is fetched (processDashboardData), for the Fidelity panel
 // (`chartQueryParams`): the range and step the query was run over, and for
 // a display fetch its budget (`points`) and the range its buckets were
-// sized over (`drawnStart`/`drawnEnd`, a cached tile's wider one). Read
-// from the layout again later, the budget would be another one when the
-// window was resized or the chart was fetched from another page.
+// sized over (`drawnStart`/`drawnEnd`, a cached tile's wider one). Computed
+// again later, the budget would be another one once the window was resized
+// or a comparison attached or detached.
 const plainFetch = ({ start, end, step }) => ({ start, end, step, points: null });
 const displayFetch = (queried, fetched) => (fetched
     ? {

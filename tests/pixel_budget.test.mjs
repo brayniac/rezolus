@@ -37,3 +37,20 @@ test('the computed cell is the half-width cell the layout draws', () => {
     window.innerWidth = 390;
     assert.equal(pixelBudget(), 366);
 });
+
+test('a comparison fetches at a full-width cell\'s budget, the rest at a half-width one\'s', async () => {
+    const { setFullWidthBudget } = await import('../src/viewer/assets/lib/data.js');
+    window.innerWidth = 1440;
+    // 1440 - 180 - 2 * 24 = 1212, clamped to 1200.
+    assert.equal(chartCellWidth(1440, { full: true }), 1212);
+    setFullWidthBudget(true);
+    try {
+        assert.equal(pixelBudget(), 1200, 'a comparison: 300 display points');
+        window.innerWidth = 1100;
+        assert.equal(pixelBudget(), 872, 'one column below 1200px: the same cell either way');
+    } finally {
+        setFullWidthBudget(false);
+    }
+    window.innerWidth = 1440;
+    assert.equal(pixelBudget(), 590, 'outside a comparison: 148 display points');
+});
