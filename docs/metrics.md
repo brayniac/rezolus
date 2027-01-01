@@ -776,7 +776,7 @@ A classic program shares one guard per CPU with every `kprobe` and classic
   `net_dev_xmit` and the driver transmit-timeout probes), `tcp_retransmit`,
   `tcp_connect_latency`'s `tcp_destroy_sock`, and, where their kprobe twins
   are loaded, `tcp_receive`, `tcp_traffic`'s `tcp_cleanup_rbuf` (reached
-  from a softirq with kernel TLS), `cpu_usage`'s `cpuacct_account_field` (a
+  from a softirq with kernel TLS, for example), `cpu_usage`'s `cpuacct_account_field` (a
   tick's CPU time by category) and `cpu_bandwidth`'s period-timer, throttle
   and unthrottle programs. Programs that run only in process context are not
   skipped. Measured on kernel 6.12 with default attribution, the exit

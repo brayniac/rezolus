@@ -637,7 +637,7 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   interrupt on that CPU are skipped (`network_interfaces`, `tcp_retransmit`,
   `tcp_connect_latency`'s `tcp_destroy_sock`, and where their kprobe twins are
   loaded `tcp_receive`, `tcp_traffic`'s `tcp_cleanup_rbuf` (reached from a
-  softirq with kernel TLS), `cpuacct_account_field` and `cpu_bandwidth`). Where
+  softirq with kernel TLS, for example), `cpuacct_account_field` and `cpu_bandwidth`). Where
   `perf_event_open` is refused but `bpf()` is allowed, the classic programs
   cannot attach on 7.0 and later, nothing falls back, and `cpu_usage` reads
   degraded.

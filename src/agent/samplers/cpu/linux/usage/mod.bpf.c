@@ -1572,10 +1572,11 @@ int handle__softirq_exit_raw(u64* ctx) {
  *   network_interfaces' kfree_skb, net_dev_xmit and driver tx-timeout
  *   programs, tcp_retransmit, tcp_connect_latency's tcp_destroy_sock, and,
  *   where their kprobe twins are loaded, tcp_receive, tcp_traffic's
- *   tcp_cleanup_rbuf (reached from a softirq with kernel TLS),
+ *   tcp_cleanup_rbuf (reached from a softirq with kernel TLS, for example),
  *   cpuacct_account_field (the tick) and cpu_bandwidth's period-timer,
- *   throttle and unthrottle programs. Programs that run only in process context are not hit. The
- *   softirq entry and exit programs above are tp_btf or raw_tp and are not hit.
+ *   throttle and unthrottle programs. Programs that run only in process
+ *   context are not hit. The softirq entry and exit programs above are tp_btf
+ *   or raw_tp and are not hit.
  *
  * Neither program has a loop or calls a subprogram: the longest path through
  * the exit program is 1,110 BPF instructions with 123 helper calls, and

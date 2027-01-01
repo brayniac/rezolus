@@ -124,7 +124,7 @@ runs, the agent's programs in an interrupt on that CPU that are classic or
 kprobes: `network_interfaces` (`kfree_skb`, `net_dev_xmit`, the driver
 transmit-timeout kprobes), `tcp_retransmit`, `tcp_connect_latency`'s
 `tcp_destroy_sock`, and where their kprobe twins are loaded `tcp_receive`,
-`tcp_traffic`'s `tcp_cleanup_rbuf` (reached from a softirq with kernel TLS),
+`tcp_traffic`'s `tcp_cleanup_rbuf` (reached from a softirq with kernel TLS, for example),
 `cpuacct_account_field` and `cpu_bandwidth`'s period-timer, throttle and
 unthrottle programs.
 
