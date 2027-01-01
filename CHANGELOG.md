@@ -40,8 +40,10 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   faithful chart, and one nothing could be judged from, has none. A page asks
   once for all of its charts (`POST /api/v1/fidelity_batch` on the server),
   with what each chart was fetched with, and once more after a zoom, a step
-  change or a switch of the histogram heatmap; a selector several charts read
-  is read once. Not shown in a comparison, for a live agent or a recording
+  change, a node or GPU change, or a switch of the histogram heatmap; a
+  selector several charts read is read once. While the heatmap is on,
+  histogram charts have no marker, since the expanded chart opens in
+  percentile mode. Not shown in a comparison, for a live agent or a recording
   still being written, or on the cgroups page.
 - The viewer's expanded chart of a host-wide counter that is also recorded per
   cgroup (CPU usage, runqueue wait, uninterruptible wait, context switches,
@@ -631,6 +633,15 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
 
 ### Fixed
 
+- **A viewer page fetches the same points however it was reached.** The
+  point budget of a chart's fetch was the width of the page's first laid-out
+  chart, or half the window before any was laid out, so a page opened by a
+  link and the same page reached from another were fetched at different
+  resolutions (at a 1100 px window, 138 and 218 points a chart), and so was
+  the expanded chart beside the dashboard. It is now computed from the
+  window's width: the width of a half-width chart. At 1440 px a chart opened
+  by a link now fetches 148 points instead of 180; at 1100 px, 218 instead
+  of 138.
 - **`cpu_perf` reads `pmu-limited` when it runs on only some of the CPUs.**
   With `reserved_pmu_cpus` set and too few counters left on those CPUs,
   `/samplers`, `/status`, `rezolus status` and a recording's sampler status

@@ -6,11 +6,16 @@
 // `fidelity=1` in the query string, ui/url_state.js).
 //
 // A page asks once for all of its charts (`POST /api/v1/fidelity_batch` on
-// the server, WasmCaptureRegistry::fidelity_batch in the WASM viewer): each
-// chart's query with the range, step and budget it was fetched with
-// (data.js `chartQueryParams`), the page's shared range and step given once.
-// The same request is not sent twice, so a page is asked about once, and
-// once more after a zoom or a step change, which change what was fetched.
+// the server; on the static site, WasmCaptureRegistry's
+// `fidelity_batch_start`, then `fidelity_batch_step` a chart at a time,
+// yielding the page's thread between slices, `fidelity_batch_finish`, and
+// `fidelity_batch_cancel` when aborted): each chart's query with the range,
+// step and budget it was fetched with (data.js `chartQueryParams`), the
+// page's shared range and step given once. The same request is not sent
+// twice, so a page is asked about once, and once more after a zoom or a
+// step change, which change what was fetched. An answer is dropped as soon
+// as its page's charts are fetched again (app.js), and a page left before
+// its answer came aborts its request.
 
 import { fidelityText } from './fidelity_panel.js';
 import { applyViewState } from '../ui/url_state.js';

@@ -204,6 +204,15 @@ fq=$(curl -fsS "http://127.0.0.1:$PORT_FILE/api/v1/fidelity?query=cpu_cores&star
 eq "fidelity status" "$(echo "$fq" | jq -r .status)" "success" "$LOGDIR/file.log"
 eq "fidelity metric" "$(echo "$fq" | jq -r '.data.metrics[0].metric')" "cpu_cores" "$LOGDIR/file.log"
 
+echo "==> /api/v1/fidelity_batch answers each chart as /api/v1/fidelity does"
+fb=$(curl -fsS -X POST -H 'content-type: application/json' \
+    --data '{"start":0,"end":10000000000,"step":60,"charts":[{"id":"cores","query":"cpu_cores","points":300},{"id":"bad","query":"sum("}]}' \
+    "http://127.0.0.1:$PORT_FILE/api/v1/fidelity_batch")
+eq "fidelity_batch status" "$(echo "$fb" | jq -r .status)" "success" "$LOGDIR/file.log"
+eq "fidelity_batch ids" "$(echo "$fb" | jq -r '[.data[].id] | join(",")')" "cores,bad" "$LOGDIR/file.log"
+eq "fidelity_batch answer = fidelity" "$(echo "$fb" | jq -cS '.data[0].data')" "$(echo "$fq" | jq -cS .data)" "$LOGDIR/file.log"
+eq "fidelity_batch bad query" "$(echo "$fb" | jq -r '.data[1].status')" "error" "$LOGDIR/file.log"
+
 echo "==> /api/v1/load_url forbidden when proxy disabled"
 lu=$(curl -fsS -X POST -H 'content-type: application/json' \
      -d '{"url":"https://httpbin.org/bytes/100"}' \

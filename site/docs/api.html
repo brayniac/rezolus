@@ -247,6 +247,14 @@ class="lg:hidden border-t border-slate-200 dark:border-slate-800 bg-white/95 dar
 
 <div class="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
 <div class="flex items-center gap-4 px-5 py-3 bg-slate-50 dark:bg-slate-900/50">
+<span class="px-2 py-0.5 bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400 text-xs font-bold rounded uppercase">POST</span>
+<code class="text-base font-bold">/api/v1/fidelity_batch</code>
+</div>
+<div class="px-5 py-4"><p class="text-base text-slate-500">What <code>/api/v1/fidelity</code> answers, for every chart of a dashboard page in one request. The body is JSON: the page's <code>start</code>, <code>end</code> and <code>step</code>, and <code>charts</code>, a list of <code>{id, query}</code> objects, each with the other parameters of <code>/api/v1/fidelity</code> it needs (<code>scope</code>, <code>points</code>, <code>rate_mode</code>, <code>drawn_start</code>, <code>drawn_end</code>) and its own <code>start</code>, <code>end</code> or <code>step</code> only where they differ from the page's. The answer's <code>data</code> lists each chart's <code>{id, status, data}</code> in the request's order, with <code>error</code> and <code>errorType</code> in place of <code>data</code> for a chart that could not be judged. A selector several charts read over the same range, step and scope is read once. Each answer is the one <code>/api/v1/fidelity</code> gives for that chart alone. More than 1024 charts, or a body that does not parse, is refused with <code>bad_data</code>. <code>?capture=</code> names the capture to read, the baseline when absent. The dashboard sends it once a page's charts have their data, to mark the charts whose verdict is <code>degraded</code>.</p></div>
+</div>
+
+<div class="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+<div class="flex items-center gap-4 px-5 py-3 bg-slate-50 dark:bg-slate-900/50">
 <span class="px-2 py-0.5 bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400 text-xs font-bold rounded uppercase">GET</span>
 <code class="text-base font-bold">/api/v1/labels</code>
 </div>
