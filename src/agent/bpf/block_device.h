@@ -82,8 +82,8 @@ struct bdev_name {
 // reason bdev_slots is one (a sparse dev_t key), and a map BPF writes, which
 // principle 5 allows off the hot path: only a request whose disk has no slot
 // touches it, with a lookup first, so a disk without a slot costs one insert
-// per drain (at most one per refresh) and a lookup per request until its next
-// scan, and a request on a disk with a slot never touches it.
+// per drain (at most one per refresh) and a lookup per request for as long
+// as it has no slot, and a request on a disk with a slot never touches it.
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, u32);
@@ -91,7 +91,7 @@ struct {
     __uint(max_entries, MAX_BLOCK_DEVICES);
 } bdev_unknown SEC(".maps");
 
-// gendisk's diskseq, added in v5.15 (87eb71074845).
+// gendisk's diskseq, added in v5.15 (cf179948554a).
 struct gendisk___diskseq {
     u64 diskseq;
 };

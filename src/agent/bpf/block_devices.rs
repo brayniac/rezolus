@@ -53,7 +53,11 @@
 //! was asked for and changed nothing doubles the least time before the next
 //! asked-for one, from [`RESCAN_FLOOR`] up to [`RESCAN_INTERVAL`], so a
 //! request that no scan can place (a disk past the cap, a queue with no disk)
-//! does not walk `/sys/block` every second.
+//! does not walk `/sys/block` every second. A report the last scan dropped
+//! (a disk past the cap is reported again after every scan) does not bring
+//! the floor back; a new report, or a scan that changed something, does. So
+//! a new disk normally waits for the first refresh at least 1 s after the
+//! last scan, and never more than [`RESCAN_INTERVAL`] (10 s).
 //!
 //! # Stability
 //!
@@ -187,6 +191,11 @@ struct Registry {
     /// Hidden disks the program reported, by `dev_t`, re-checked against
     /// `/sys/block` at every scan.
     reported: BTreeMap<u32, Reported>,
+    /// The reports the last scan dropped, replaced at every scan. A disk
+    /// past the cap is among the scanned disks, so each scan drops its
+    /// report and the program reports it again; that report is not new and
+    /// must not bring the floor back.
+    refused: BTreeMap<u32, Reported>,
 }
 
 impl Registry {
@@ -198,6 +207,7 @@ impl Registry {
             floor: RESCAN_FLOOR,
             dropped: 0,
             reported: BTreeMap::new(),
+            refused: BTreeMap::new(),
         }
     }
 
@@ -229,7 +239,10 @@ impl Registry {
     }
 
     /// Remember a disk the program reported. A report the table did not
-    /// have resets the floor, since the next scan may place it.
+    /// have, and the last scan did not drop, resets the floor, since the
+    /// next scan may place it. A report replaces any other under the same
+    /// name: that disk was removed and added again with a new `dev_t`, and
+    /// before v5.15 (no `diskseq`) the old report would still check out.
     fn report(&mut self, dev: u32, reported: Reported) {
         if self.reported.get(&dev) == Some(&reported) {
             return;
@@ -237,8 +250,37 @@ impl Registry {
         if !self.reported.contains_key(&dev) && self.reported.len() >= MAX_REPORTED {
             return;
         }
+        if self.refused.get(&dev) != Some(&reported) {
+            self.floor = RESCAN_FLOOR;
+        }
+        self.reported.retain(|_, r| r.name != reported.name);
         self.reported.insert(dev, reported);
-        self.floor = RESCAN_FLOOR;
+    }
+
+    /// Scan `sys_block` when a scan is due at `now`.
+    fn refresh(&mut self, sys_block: &Path, now: Instant) {
+        let Some(asked) = self.due(now) else {
+            return;
+        };
+        let changed = match scan(sys_block) {
+            Ok(mut devices) => {
+                devices.extend(hidden(
+                    sys_block,
+                    &mut self.reported,
+                    &mut self.refused,
+                    &devices,
+                ));
+                assign(self, devices)
+            }
+            Err(e) => {
+                warn!(
+                    "block device slots: could not read {}: {e}",
+                    sys_block.display()
+                );
+                false
+            }
+        };
+        self.scanned(now, asked, changed);
     }
 }
 
@@ -246,24 +288,11 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registr
 
 /// The current assignment, rescanning `/sys/block` first when one is due:
 /// [`RESCAN_INTERVAL`] has passed, or [`request_rescan`] was called and at
-/// least [`RESCAN_FLOOR`] has passed, or this is the first call.
+/// least the current floor has passed (from [`RESCAN_FLOOR`] up to
+/// [`RESCAN_INTERVAL`]), or this is the first call.
 pub fn current() -> Arc<Assignment> {
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if let Some(asked) = registry.due(now) {
-        let sys_block = Path::new(SYS_BLOCK);
-        let changed = match scan(sys_block) {
-            Ok(mut devices) => {
-                devices.extend(hidden(sys_block, &mut registry.reported, &devices));
-                assign(&mut registry, devices)
-            }
-            Err(e) => {
-                warn!("block device slots: could not read {SYS_BLOCK}: {e}");
-                false
-            }
-        };
-        registry.scanned(now, asked, changed);
-    }
+    registry.refresh(Path::new(SYS_BLOCK), Instant::now());
     registry.assignment.clone()
 }
 
@@ -357,24 +386,29 @@ fn completes_requests(dir: &Path) -> bool {
 /// cap, is reported too), or when `/sys/block/<name>` is gone, has a `dev`
 /// file, cannot complete requests or has another `diskseq`: the disk was
 /// removed, and the program reports whatever has the `dev_t` now on its next
-/// request.
+/// request. The dropped reports replace `refused`.
 fn hidden(
     sys_block: &Path,
     reported: &mut BTreeMap<u32, Reported>,
+    refused: &mut BTreeMap<u32, Reported>,
     found: &[BlockDevice],
 ) -> Vec<BlockDevice> {
     let mut out = Vec::new();
+    refused.clear();
     reported.retain(|&dev, r| {
         if found.iter().any(|d| d.dev == dev) {
+            refused.insert(dev, r.clone());
             return false;
         }
         // sysfs spells a '/' in a disk name as '!'.
         let dir = sys_block.join(r.name.replace('/', "!"));
         if !dir.is_dir() || dir.join("dev").exists() || !completes_requests(&dir) {
+            refused.insert(dev, r.clone());
             return false;
         }
         let diskseq = read_trim(&dir.join("diskseq")).and_then(|s| s.parse::<u64>().ok());
         if r.diskseq != 0 && diskseq != Some(r.diskseq) {
+            refused.insert(dev, r.clone());
             return false;
         }
         out.push(BlockDevice {
@@ -690,7 +724,7 @@ mod tests {
         r.reported = reported;
 
         let mut devices = scan(root).unwrap();
-        devices.extend(hidden(root, &mut r.reported, &devices));
+        devices.extend(hidden(root, &mut r.reported, &mut r.refused, &devices));
         assert!(assign(&mut r, devices));
         assert_eq!(
             occupants(&r),
@@ -714,7 +748,7 @@ mod tests {
         // Path 0 is removed.
         std::fs::remove_dir_all(root.join("nvme0c0n1")).unwrap();
         let mut devices = scan(root).unwrap();
-        devices.extend(hidden(root, &mut r.reported, &devices));
+        devices.extend(hidden(root, &mut r.reported, &mut r.refused, &devices));
         assert!(assign(&mut r, devices));
         assert_eq!(occupants(&r), vec![(3, "sda".to_string())]);
         assert!(r.reported.is_empty());
@@ -728,7 +762,7 @@ mod tests {
         sysfs_disk(root, "nvme0c0n1", None, "1000", None, true);
         let mut reported = BTreeMap::new();
         reported.insert(7, parse_reported(&name_value("nvme0c0n1", 0)).unwrap());
-        let found = hidden(root, &mut reported, &[]);
+        let found = hidden(root, &mut reported, &mut BTreeMap::new(), &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].diskseq, None);
     }
@@ -766,6 +800,67 @@ mod tests {
         r.floor = RESCAN_INTERVAL;
         r.report(9, parse_reported(&name_value("nvme0c0n1", 1)).unwrap());
         assert_eq!(r.floor, RESCAN_INTERVAL, "a report it already has does not");
+    }
+
+    /// 70 busy disks: the 7 past the cap move slot 0 on every refresh and
+    /// are reported again after each scan drops their reports. Those
+    /// reports are not new, so the asked-for scans still back off.
+    #[test]
+    fn disks_past_the_cap_reported_again_do_not_undo_the_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let disks: Vec<(u32, String)> = (0..70)
+            .map(|i| {
+                let name = format!("sd{i:03}");
+                let devnum = format!("8:{}", i * 16);
+                sysfs_disk(root, &name, Some(&devnum), "1000", Some("1"), true);
+                (kernel_dev(&devnum).unwrap(), name)
+            })
+            .collect();
+        let past_cap = &disks[MAX_BLOCK_DEVICES - 1..];
+        assert_eq!(past_cap.len(), 7);
+
+        let mut r = Registry::new();
+        let t0 = Instant::now();
+        let mut scans = Vec::new();
+        for second in 0..60u64 {
+            let now = t0 + Duration::from_secs(second);
+            if second > 0 {
+                // A refresh: slot 0 moved, the reader drained the reports.
+                for (dev, name) in past_cap {
+                    r.report(*dev, parse_reported(&name_value(name, 1)).unwrap());
+                }
+                r.rescan_requested = true;
+            }
+            let before = r.last_scan;
+            r.refresh(root, now);
+            if r.last_scan != before {
+                scans.push(second);
+            }
+        }
+        assert_eq!(r.dropped, 7);
+        assert_eq!(scans, vec![0, 1, 3, 7, 15, 25, 35, 45, 55]);
+    }
+
+    /// Before v5.15 (no diskseq), a hidden path removed and added again with
+    /// a new `dev_t` between two scans keeps one slot under its name.
+    #[test]
+    fn a_hidden_path_back_under_a_new_dev_t_holds_one_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        sysfs_disk(root, "nvme0c0n1", None, "1000", None, true);
+        let mut r = Registry::new();
+        r.report(1, parse_reported(&name_value("nvme0c0n1", 0)).unwrap());
+        r.report(2, parse_reported(&name_value("nvme0c0n1", 0)).unwrap());
+        r.refresh(root, Instant::now());
+        let held: Vec<(u32, String)> = r
+            .assignment
+            .slots
+            .iter()
+            .flatten()
+            .map(|d| (d.dev, d.name.clone()))
+            .collect();
+        assert_eq!(held, vec![(2, "nvme0c0n1".to_string())]);
     }
 
     /// Apply a reader's changes to a model of the BPF lookup map and the
