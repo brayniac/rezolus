@@ -78,7 +78,7 @@ cost, mean of six repeats (95 % interval of the paired difference):
 
 In the caller's time per operation, fork and exit moved by −599 ns (−1,793
 to +594) and fork, exec and exit by +1,342 ns (+325 to +2,359), on paths of
-37 and 72 µs (question 3).
+about 38 and 73 µs (question 3).
 
 ## Why the softirq programs missed
 
@@ -115,7 +115,8 @@ programs missing nothing. Read from source; not traced per event.
    `PREEMPT_RT_NEEDS_BH_LOCK`, two tasks' softirqs on one CPU can interleave
    (7.0 `kernel/softirq.c:169`); then the one start stamp per CPU can lose a
    softirq's time or measure it from the other's start, whichever kind of
-   program reads it.
+   program reads it. From 7.0 the `tp_btf` and `raw_tp` programs can also be
+   preempted mid-run there, and a softirq's count can then be lost.
 
 What still misses from 7.0: an exit or exec while a preempted `bpf()` map
 operation holds the guard on its CPU; and, while the exit or exec program
@@ -123,6 +124,7 @@ runs, the agent's programs in an interrupt on that CPU that are classic or
 kprobes: `network_interfaces` (`kfree_skb`, `net_dev_xmit`, the driver
 transmit-timeout kprobes), `tcp_retransmit`, `tcp_connect_latency`'s
 `tcp_destroy_sock`, and where their kprobe twins are loaded `tcp_receive`,
+`tcp_traffic`'s `tcp_cleanup_rbuf` (reached from a softirq with kernel TLS),
 `cpuacct_account_field` and `cpu_bandwidth`'s period-timer, throttle and
 unthrottle programs.
 

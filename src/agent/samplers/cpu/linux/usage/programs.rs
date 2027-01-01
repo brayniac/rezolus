@@ -355,6 +355,61 @@ mod tests {
         }
     }
 
+    /// The body of the program `head` opens in mod.bpf.c, up to its closing
+    /// brace at the start of a line.
+    fn program_body<'a>(source: &'a str, head: &str) -> &'a str {
+        let start = source.find(head).expect("program in mod.bpf.c") + head.len();
+        let len = source[start..].find("\n}\n").expect("program ends");
+        &source[start..start + len]
+    }
+
+    /// Each program calls the handler of its own hook, so swapping two
+    /// handlers (entry for exit, exit for exec) fails here rather than in a
+    /// kernel.
+    #[test]
+    fn each_program_calls_its_own_handler() {
+        let source = include_str!("mod.bpf.c");
+        let sections = [
+            "tp_btf/softirq_entry",
+            "tp_btf/softirq_exit",
+            "raw_tp/softirq_entry",
+            "raw_tp/softirq_exit",
+            "tracepoint/sched/sched_process_exit",
+            "tp_btf/sched_process_exit",
+            "raw_tp/sched_process_exit",
+            "tracepoint/sched/sched_process_exec",
+            "tp_btf/sched_process_exec",
+            "raw_tp/sched_process_exec",
+        ];
+        let programs = SOFTIRQ_BTF
+            .iter()
+            .chain(SOFTIRQ_RAW.iter())
+            .chain(EXIT.iter())
+            .chain(EXEC.iter());
+        let others = [
+            "account_softirq_entry(",
+            "account_softirq_exit(",
+            "account__sched_process_exit(",
+            "account__sched_process_exec(",
+        ];
+        for (section, program) in sections.into_iter().zip(programs) {
+            let handler = if section.ends_with("softirq_entry") {
+                "account_softirq_entry("
+            } else if section.ends_with("softirq_exit") {
+                "account_softirq_exit("
+            } else if section.ends_with("sched_process_exit") {
+                "account__sched_process_exit("
+            } else {
+                "account__sched_process_exec("
+            };
+            let body = program_body(source, &format!("SEC(\"{section}\")\nint {program}("));
+            assert!(body.contains(handler), "{program} does not call {handler}");
+            for other in others.iter().filter(|other| **other != handler) {
+                assert!(!body.contains(other), "{program} calls {other}");
+            }
+        }
+    }
+
     /// The roots libbpf reads, as its `tracefs_path` names them.
     #[test]
     fn the_roots_are_libbpfs() {

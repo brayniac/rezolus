@@ -775,9 +775,10 @@ A classic program shares one guard per CPU with every `kprobe` and classic
   `tracepoint` programs: those of `network_interfaces` (`kfree_skb`,
   `net_dev_xmit` and the driver transmit-timeout probes), `tcp_retransmit`,
   `tcp_connect_latency`'s `tcp_destroy_sock`, and, where their kprobe twins
-  are loaded, `tcp_receive`, `cpu_usage`'s `cpuacct_account_field` (a tick's
-  CPU time by category) and `cpu_bandwidth`'s period-timer, throttle and
-  unthrottle programs. Programs that run only in process context are not
+  are loaded, `tcp_receive`, `tcp_traffic`'s `tcp_cleanup_rbuf` (reached
+  from a softirq with kernel TLS), `cpu_usage`'s `cpuacct_account_field` (a
+  tick's CPU time by category) and `cpu_bandwidth`'s period-timer, throttle
+  and unthrottle programs. Programs that run only in process context are not
   skipped. Measured on kernel 6.12 with default attribution, the exit
   program's body took 314 ns a run after a fork and 357 ns after a fork and
   exec, and the exec program's 103 ns; the perf path around a classic program
@@ -793,8 +794,10 @@ classic or kprobe program, or a `bpf()` map operation, on the CPU does not
 make them skip. On a kernel without `PREEMPT_RT` a softirq runs with
 preemption off and no second softirq starts on its CPU before it ends, so
 they are not skipped at all. On `PREEMPT_RT` from 6.18 (without
-`PREEMPT_RT_NEEDS_BH_LOCK`) two softirqs on a CPU can interleave; a softirq's count
-or time can then be lost, or its time measured from the other's start.
+`PREEMPT_RT_NEEDS_BH_LOCK`) two softirqs on a CPU can interleave; a
+softirq's time can then be lost, or measured from the other's start. From
+7.0 the programs can also be preempted there, and a softirq's count can be
+lost too.
 
 On Linux, `isolated` is `true` for a CPU listed in
 `/sys/devices/system/cpu/isolated` (see [cpu_cores](#cpu_cores)) and `false`

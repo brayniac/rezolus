@@ -620,7 +620,7 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
 
 ### Fixed
 
-- **`cpu_usage` counts every process exit and exec on Linux 7.0 and later.**
+- **`cpu_usage` no longer loses process exits and execs to preemption on Linux 7.0 and later.**
   From 7.0 the `tp_btf` and `raw_tp` programs at `sched_process_exit` and
   `sched_process_exec` can be preempted, and the kernel then skips that program
   for other exits on the CPU until it resumes: a skipped exit was missing from
@@ -636,7 +636,8 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   exec program runs, the agent's kprobe and classic tracepoint programs in an
   interrupt on that CPU are skipped (`network_interfaces`, `tcp_retransmit`,
   `tcp_connect_latency`'s `tcp_destroy_sock`, and where their kprobe twins are
-  loaded `tcp_receive`, `cpuacct_account_field` and `cpu_bandwidth`). Where
+  loaded `tcp_receive`, `tcp_traffic`'s `tcp_cleanup_rbuf` (reached from a
+  softirq with kernel TLS), `cpuacct_account_field` and `cpu_bandwidth`). Where
   `perf_event_open` is refused but `bpf()` is allowed, the classic programs
   cannot attach on 7.0 and later, nothing falls back, and `cpu_usage` reads
   degraded.

@@ -1447,17 +1447,20 @@ int handle__task_rename_raw(u64* ctx) {
  * cannot start on the CPU before this one's exit. So neither program misses
  * through its own count, and softirq_start holds one stamp per CPU.
  *
- * On PREEMPT_RT, softirqs run in task context and the programs can be
- * preempted. Up to 6.17, and from 6.18 with PREEMPT_RT_NEEDS_BH_LOCK, the
+ * On PREEMPT_RT, softirqs run in task context and can be preempted; from 7.0
+ * so can these programs (through 6.19 the tracepoint disables preemption
+ * around them). Up to 6.17, and from 6.18 with PREEMPT_RT_NEEDS_BH_LOCK, the
  * per-CPU softirq_ctrl.lock keeps any other task from running softirqs on
  * that CPU meanwhile (7.0 kernel/softirq.c:169), so again no second run can
  * start there. From 6.18 without that option, another task on the CPU can run
- * softirqs while one is preempted: two softirqs on a CPU can interleave, and
- * a program preempted mid-run makes another run on that CPU a miss. An entry
- * without its exit leaves its stamp, which the next entry on the CPU
- * overwrites or the next exit uses, charging that softirq from the older
- * entry. An exit without its entry finds the stamp zeroed by the last exit
- * and adds nothing, or finds another softirq's stamp and charges from it.
+ * softirqs while one is preempted, so two softirqs on a CPU can interleave.
+ * From 7.0 a program preempted mid-run also makes its runs for the other
+ * softirqs on that CPU misses; a classic program, which runs with preemption
+ * off, would not miss those. An entry without its exit leaves its stamp,
+ * which the next entry on the CPU overwrites or the next exit uses, charging
+ * that softirq from the older entry. An exit without its entry finds the
+ * stamp zeroed by the last exit and adds nothing, or finds another softirq's
+ * stamp and charges from it.
  * The counts stay exact when only an exit is lost. Interleaved softirqs share
  * the one stamp per CPU whichever kind of program reads it.
  */
@@ -1568,17 +1571,19 @@ int handle__softirq_exit_raw(u64* ctx) {
  *   classic and kprobe programs there are skipped. Those are
  *   network_interfaces' kfree_skb, net_dev_xmit and driver tx-timeout
  *   programs, tcp_retransmit, tcp_connect_latency's tcp_destroy_sock, and,
- *   where their kprobe twins are loaded, tcp_receive, cpuacct_account_field
- *   (the tick) and cpu_bandwidth's period-timer, throttle and unthrottle
- *   programs. Programs that run only in process context are not hit. The
+ *   where their kprobe twins are loaded, tcp_receive, tcp_traffic's
+ *   tcp_cleanup_rbuf (reached from a softirq with kernel TLS),
+ *   cpuacct_account_field (the tick) and cpu_bandwidth's period-timer,
+ *   throttle and unthrottle programs. Programs that run only in process context are not hit. The
  *   softirq entry and exit programs above are tp_btf or raw_tp and are not hit.
  *
  * Neither program has a loop or calls a subprogram: the longest path through
  * the exit program is 1,110 BPF instructions with 123 helper calls, and
- * through the exec program 1,481 with 169, most of them bpf_probe_read_kernel.
- * Measured on 6.12 with default attribution, the program body (run_time_ns,
- * which leaves out the perf path around it) averaged 314 ns per exit after a
- * fork, 357 ns per exit after a fork and exec, and 103 ns per exec.
+ * through the exec program 1,481 with 169, most of them bpf_map_update_elem
+ * and bpf_probe_read_kernel. Measured on 6.12 with default attribution, the
+ * program body (run_time_ns, which leaves out the perf path around it)
+ * averaged 314 ns per exit after a fork, 357 ns per exit after a fork and
+ * exec, and 103 ns per exec.
  *
  * The exiting or exec'ing task is current at both call sites on every kernel
  * from 5.8 (do_exit's tsk = current; exec_binprm passes current), so the
