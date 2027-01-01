@@ -623,28 +623,28 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
 - **`cpu_usage` handles process exit and exec with classic tracepoint
   programs from Linux 5.16, so that kernel 7.0 and later do not skip them.**
   From 7.0 the `tp_btf` and `raw_tp` programs at `sched_process_exit` and
-  `sched_process_exec` can be preempted, and the kernel then skips that
-  program for other exits on the CPU until it resumes. A skipped exit is
-  missing from `process_exit`, its CPU time from `cpu_usage_exited_tasks`, and
-  its per-task series stays labelled until the next sweep. A classic program
-  runs with preemption off on every kernel. The classic programs are used from
-  5.16 wherever tracefs lists the two events, since no kernel feature tells a
-  preemptible tracepoint apart; before 5.16 a long exec path would make the
-  kernel warn in the classic program's perf path, and there the `tp_btf` or
-  `raw_tp` program is used, as before, and as wherever tracefs does not list
-  the events. A classic program shares a per-CPU guard with every `kprobe`
-  and classic tracepoint program, at a cost: an exit or exec is skipped while
-  a preempted `bpf()` map operation (or, from 7.2, a preemptible program
-  updating a `BPF_MAP_TYPE_RHASH` map) holds it on that CPU, which can last a
-  scheduler slice; and an interrupt that lands while the exit or exec program
-  runs loses every softirq of its pass, up to about 2 ms, from `softirq` and
-  `softirq_time`. Any other kprobe or classic tracepoint program that runs in
-  that softirq is skipped too, including those of `network_interfaces`,
-  `tcp_retransmit`, `tcp_connect_latency` and, where its kprobe twin is
-  loaded, `tcp_receive`. A classic program costs more per exit and exec than
-  a `tp_btf` one. Where `perf_event_open` is refused but `bpf()` is allowed,
-  the classic programs cannot attach, nothing falls back, and `cpu_usage`
-  reads degraded.
+  `sched_process_exec` can be preempted, and the kernel then skips that program
+  for other exits on the CPU until it resumes. A skipped exit is missing from
+  `process_exit`, its CPU time from `cpu_usage_exited_tasks`, and its per-task
+  series stays labelled until the next sweep. A classic program runs with
+  preemption off on every kernel. The classic programs are used from 5.16
+  wherever tracefs lists the two events, since no kernel feature tells a
+  preemptible tracepoint apart; before mainline 5.16 a long exec path would
+  make the kernel warn in the classic program's perf path, and there the
+  `tp_btf` or `raw_tp` program is used, as before, and as wherever tracefs does
+  not list the events. A classic program shares a per-CPU guard with every
+  `kprobe` and classic tracepoint program, at a cost: an exit or exec is
+  skipped while a preempted `bpf()` map operation (or, from 7.2, a preemptible
+  program updating or deleting from a `BPF_MAP_TYPE_RHASH` map) holds it on
+  that CPU, which can last a scheduler slice; and an interrupt that lands while
+  the exit or exec program runs loses every softirq of its pass, which can last
+  about 2 ms, from `softirq` and `softirq_time`. Any other kprobe or classic
+  tracepoint program that runs in that softirq is skipped too, including those
+  of `network_interfaces`, `tcp_retransmit`, `tcp_connect_latency` and, where
+  its kprobe twin is loaded, `tcp_receive`. A classic program costs more per
+  exit and exec than a `tp_btf` one. Where `perf_event_open` is refused but
+  `bpf()` is allowed, the classic programs cannot attach, nothing falls back,
+  and `cpu_usage` reads degraded.
 - **`cpu_perf` reads `pmu-limited` when it runs on only some of the CPUs.**
   With `reserved_pmu_cpus` set and too few counters left on those CPUs,
   `/samplers`, `/status`, `rezolus status` and a recording's sampler status

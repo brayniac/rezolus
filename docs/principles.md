@@ -160,18 +160,17 @@ misses there undercounts.
 Where a skip costs more than a count, the classic `tracepoint` can rank above
 `tp_btf`. A classic program runs with preemption off on every kernel: the
 tracepoint disables it before 7.0, and the perf path does from 7.0
-(`include/trace/perf.h:74`). The `cpu_usage` sampler's `sched_process_exit`
-and `sched_process_exec` programs are classic from 5.16 wherever tracefs
-lists the events, since a skipped exit loses the thread's CPU time from the
-exited totals and leaves its series labelled until the next sweep, and these
-hooks are rare enough that the classic path's extra cost per event does not
-matter. Before 5.16 the perf path's 2048-byte record buffer is too small for
-a long exec path, and the tracepoint there runs with preemption off, so the
-`tp_btf` or `raw_tp` program stays. The preemptible kernels cannot be
-detected (the change is in inline tracepoint macros), so the classic
-programs are not gated on them. The classic program's shared guard is the
-price; the comment above those programs in `cpu/linux/usage/mod.bpf.c`
-describes it.
+(`include/trace/perf.h:74`). The `cpu_usage` sampler's `sched_process_exit` and
+`sched_process_exec` programs are classic from 5.16 wherever tracefs lists the
+events, since a skipped exit loses the thread's CPU time from the exited totals
+and leaves its series labelled until the next sweep, and these hooks are rare
+enough that the classic path's extra cost per event does not matter. Before
+mainline 5.16 the perf path's 2048-byte record buffer is too small for a long
+exec path, and the tracepoint there runs with preemption off, so the `tp_btf`
+or `raw_tp` program stays. The preemptible kernels cannot be detected (the
+change is in inline tracepoint macros), so the classic programs are not gated
+on them. The classic program's shared guard is the price; the comment above
+those programs in `cpu/linux/usage/mod.bpf.c` describes it.
 
 **How to apply.**
 - New samplers default to the highest-preference attach the target supports.

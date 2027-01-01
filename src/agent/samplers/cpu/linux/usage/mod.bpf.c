@@ -1475,7 +1475,7 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
  * The classic tracepoint programs (`_tp`) are loaded from 5.16 where tracefs
  * lists the event; the tp_btf twin (kernel BTF) or the raw_tp twin where it
  * does not, and before 5.16 (`lifecycle_programs` in programs.rs). Before
- * 5.16 the perf path's record buffer is 2048 bytes (5.15
+ * mainline 5.16 the perf path's record buffer is 2048 bytes (5.15
  * include/linux/trace_events.h:674), and an exec of a longer path makes the
  * kernel warn and skip the program (5.15 kernel/trace/trace_event_perf.c:402);
  * tracepoints there run with preemption off, so the other programs do not
@@ -1501,17 +1501,19 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
  * - An exit or exec is skipped when the guard is already held on its CPU.
  *   These hooks fire in process context, outside any other program of the
  *   family, so the holder is a bpf() map operation from user space or, from
- *   7.2, a preemptible BPF program updating a BPF_MAP_TYPE_RHASH map (7.4
- *   kernel/bpf/hashtab.c:3152 and 3272). Both raise the guard with only
- *   migration disabled (bpf_disable_instrumentation) and can be preempted on
- *   a preemptible kernel.
+ *   7.2, a preemptible BPF program updating or deleting from a
+ *   BPF_MAP_TYPE_RHASH map (7.4 kernel/bpf/hashtab.c:3152 and 3272). Both
+ *   raise the guard with only migration disabled (bpf_disable_instrumentation)
+ *   and can be preempted on a preemptible kernel.
  *
  * - While one of these programs runs, an interrupt on its CPU may run
  *   pending softirqs on its way out. Any classic or kprobe program in them,
  *   softirq_enter and softirq_exit below among them, finds the guard held and
  *   is skipped. Both are skipped for the same softirq, so its count and its
  *   time are lost rather than misattributed. So is a tick's
- *   cpuacct_account_field where the kprobe twin is loaded.
+ *   cpuacct_account_field where the kprobe twin is loaded, and so are
+ *   cpu_bandwidth's period-timer and unthrottle programs when that interrupt
+ *   is the CFS period timer and their kprobe twins are loaded.
  *
  * The first lasts until the preempted operation runs again, which can be a
  * scheduler slice, and skips every exit and exec on that CPU until then. The
