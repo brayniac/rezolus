@@ -503,7 +503,7 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
     if !lookup {
         info!("{NAME}: lookup is off in the config; the lookup series are absent");
     }
-    let measured: Vec<bool> = (0..OPS.len()).map(|op| measured(&selection, op)).collect();
+    let loaded: Vec<bool> = (0..OPS.len()).map(|op| measured(&selection, op)).collect();
 
     let cgroup_attribution = config.cgroup_attribution(NAME);
 
@@ -521,7 +521,7 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
     .filesystem_counters(
         "counters",
         "fs_slots",
-        counters(|op| measured[op]),
+        counters(|op| loaded[op]),
         &COUNTERS_ACQ,
         &FS_IDENTITY,
     )
@@ -568,12 +568,12 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
     // distinguished by `op` — see stats.rs.
     // An operation whose programs are not loaded registers none of its
     // series, so they are absent.
-    for (op, _) in OPS.iter().zip(&measured).filter(|(_, m)| **m) {
+    for (op, _) in OPS.iter().zip(&loaded).filter(|(_, m)| **m) {
         builder = builder.histogram(op.latency_map, op.latency, &LATENCIES_ACQ);
     }
 
     if cgroup_attribution {
-        for (op, _) in OPS.iter().zip(&measured).filter(|(_, m)| **m) {
+        for (op, _) in OPS.iter().zip(&loaded).filter(|(_, m)| **m) {
             builder = builder
                 .cgroup_counters(
                     op.cgroup_ops_map,
@@ -880,8 +880,8 @@ mod tests {
         ] {
             let s = select_programs(kernel, lookup);
             let off = index(off);
-            for op in 0..OPS.len() {
-                assert_eq!(measured(&s, op), op != off, "{}", OPS[op].name);
+            for (i, op) in OPS.iter().enumerate() {
+                assert_eq!(measured(&s, i), i != off, "{}", op.name);
             }
             let some = counters(|op| measured(&s, op));
             assert_eq!(some.len(), COUNTER_COUNT);
