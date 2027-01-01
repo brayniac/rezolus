@@ -145,6 +145,18 @@ test('the selections travel the same way, and a chart\'s keys stay with their en
     assert.equal(w.fidelity, true, 'Forward to the chart keeps its panel open');
 });
 
+test('a write after a route change that did not sync keeps the window', () => {
+    clearViewState();
+    load('/#/overview');
+    writeViewState({ from, to });
+    // A route with no onmatch (the About card): nothing put the keys back.
+    window.history.pushState(null, '', '#/about');
+    assert.equal(window.location.search, '');
+    writeViewState({ node: 'web-04' });
+    const v = parseViewState(window.location.search);
+    assert.deepEqual([v.from, v.to, v.node], [from, to, 'web-04']);
+});
+
 test('clearing the view state (another file) leaves nothing to put back', () => {
     load(`/?from=${FROM}&to=${TO}#/cpu`);
     readViewState();

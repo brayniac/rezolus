@@ -7,7 +7,7 @@
 // again in this process (tests/support/fidelity_page.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { app, batches, enter, render, markedIds, settle } from './support/fidelity_page.mjs';
+import { app, batches, ranges, enter, render, markedIds, settle } from './support/fidelity_page.mjs';
 
 const pf = app.getPageFidelity();
 const init = (config) => {
@@ -56,6 +56,18 @@ for (const [name, config] of [
         app.stopRefreshing?.();
     });
 }
+
+test('a live agent\'s or a followed recording\'s cached page is not fetched again on entry', async () => {
+    for (const config of [{ liveMode: true }, { following: true }]) {
+        init(config);
+        await enter('/cpu');
+        await enter('/memory');
+        const r = ranges.length;
+        await enter('/cpu');
+        assert.equal(ranges.slice(r).filter((q) => q.query === 'slow_gauge').length, 0, JSON.stringify(config));
+        app.stopRefreshing?.();
+    }
+});
 
 test('a comparison\'s charts have no marker, even with a verdict at hand', async () => {
     init({ compareMode: true });
