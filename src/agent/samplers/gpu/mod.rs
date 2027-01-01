@@ -10,3 +10,9 @@ mod macos;
 #[path = "linux/nvidia/video.rs"]
 #[allow(dead_code)]
 mod nvidia_video;
+
+// Likewise the NVIDIA sweep's interval, dispatch and publish buffer.
+#[cfg(all(test, not(target_os = "linux")))]
+#[path = "linux/nvidia/sweep.rs"]
+#[allow(dead_code)]
+mod nvidia_sweep;

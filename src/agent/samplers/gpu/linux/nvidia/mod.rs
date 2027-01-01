@@ -15,37 +15,33 @@
 //! `[samplers.gpu_nvidia] interval`, default 1 s. `refresh` only asks the
 //! [`BlockingWorker`] for a permit; when a sweep is due it dispatches the
 //! sweep to the blocking pool and returns without waiting for it, and
-//! otherwise it returns at once. Consumers read the values of the last
-//! sweep that completed, so the poll that starts a sweep publishes the one
-//! before it. A consumer polling at the interval (the worker admits a poll
-//! up to 50 ms early, for timer jitter) gets a new sweep each poll as long
-//! as a sweep finishes before the next poll; one polling faster sees the
-//! same values repeated. The
-//! acquisition window `gpu_nvidia_devices` is stamped by the blocking task
-//! around the NVML calls, so it says when the values were read.
+//! otherwise it returns at once. The sweep collects its values and writes
+//! them together when it ends, so consumers read the values of the last
+//! sweep that completed, and the poll that starts a sweep publishes the one
+//! before it. The first poll after the agent starts begins the first sweep
+//! and has no values for these metrics. A consumer polling at the interval
+//! (the worker admits a poll up to 50 ms early, for timer jitter) gets a new
+//! sweep each poll as long as a sweep finishes before the next poll. A
+//! scrape faster than the interval returns the same values again; a
+//! recording has one row per completed sweep. The acquisition window
+//! `gpu_nvidia_devices` is stamped by the blocking task around the NVML
+//! calls, so it says when the values were read.
+//!
+//! For a sweep shorter than the interval and a consumer that polls
+//! regularly, a value can be up to about one interval, plus one consumer
+//! period, plus one sweep old. A consumer slower than the interval reads
+//! values about one of its own periods old, and the first poll after a time
+//! with no consumer reads values from before it.
 //!
 //! `gpu_pcie_throughput` is NVML's own ~20 ms sample taken inside the call,
 //! not an average over the interval. That was already so when the sweep ran
 //! inline; reading on the blocking pool only changes how old the served
-//! value can be (up to about one interval plus one consumer period plus one
-//! sweep).
+//! value can be.
 
-const NAME: &str = "gpu_nvidia";
-
-/// Built-in sweep cadence when `[samplers.gpu_nvidia] interval` is unset.
-///
-/// One second is the interval recordings are usually taken at. A sweep of
-/// one L4 takes about 52 ms, and eight GPUs would take about 0.42 s if the
-/// cost scales per GPU (not measured), so a consumer polling every second
-/// still gets a new sweep on every poll. A shorter interval would make
-/// the sweep run back to back on large hosts for values (clocks, power,
-/// memory, PCIe) that a 1 s recording cannot resolve more finely anyway.
-const DEFAULT_READ_INTERVAL: Duration = Duration::from_secs(1);
-
-use crate::agent::samplers::blocking::{recover_lock, BlockingWorker, Cadence, SCRAPE_TOLERANCE};
+use crate::agent::samplers::blocking::{BlockingWorker, Cadence, SCRAPE_TOLERANCE};
 use crate::agent::*;
 
-use metriken::GaugeGroup;
+use metriken::{CounterGroup, GaugeGroup};
 use nvml_wrapper::enum_wrappers::device::*;
 use nvml_wrapper::enums::gpm::GpmMetricId;
 use nvml_wrapper::error::NvmlError;
@@ -55,9 +51,11 @@ use nvml_wrapper::Nvml;
 use std::time::Duration;
 
 mod stats;
+mod sweep;
 mod video;
 
 use stats::*;
+use sweep::NAME;
 use video::Answer;
 
 const KB: i64 = 1024;
@@ -66,6 +64,21 @@ const MHZ: i64 = 1_000_000;
 
 /// GaugeGroup's unset sentinel: a slot holding it is not published.
 const UNSET: i64 = i64::MIN;
+
+impl sweep::Group<i64> for GaugeGroup {
+    fn write(&self, id: usize, value: i64) {
+        self.set(id, value);
+    }
+}
+
+impl sweep::Group<u64> for CounterGroup {
+    fn write(&self, id: usize, value: u64) {
+        self.set(id, value);
+    }
+}
+
+/// One sweep's values, written together when the sweep ends.
+type Collected = sweep::Collected<'static, CounterGroup, GaugeGroup, video::Readings>;
 
 impl video::Slot for GaugeGroup {
     /// Set slot `id` to `value`, or leave it unpublished when there is none,
@@ -216,9 +229,7 @@ fn init(config: Arc<Config>) -> SamplerResult {
         other => anyhow::Error::from(other),
     })?;
 
-    let interval = config
-        .sampler_interval(NAME)
-        .unwrap_or(DEFAULT_READ_INTERVAL);
+    let interval = sweep::read_interval(&config);
 
     debug!(
         "{NAME}: sweeping {} GPU(s) every {interval:?}",
@@ -232,8 +243,12 @@ fn init(config: Arc<Config>) -> SamplerResult {
         // first refresh after it finishes, so the values stay as fresh as
         // the sweep allows. Admission happens only on a refresh, so the
         // consumers still bound how often the sweep runs.
+        //
+        // The stuck warning names a sweep that does not return (a hung
+        // driver call), which would otherwise stop these metrics in silence.
         worker: BlockingWorker::new(NAME, interval, Cadence::FromDispatch)
-            .with_tolerance(SCRAPE_TOLERANCE),
+            .with_tolerance(SCRAPE_TOLERANCE)
+            .with_stuck_warning((interval * 3).max(Duration::from_secs(10))),
     })))
 }
 
@@ -265,14 +280,7 @@ impl Sampler for Nvidia {
         // time check. The NVML calls run on the blocking pool, and this
         // refresh does not wait for them; the values it leaves in place are
         // the last completed sweep's.
-        let Some(permit) = self.worker.try_acquire() else {
-            return;
-        };
-
-        let inner = self.inner.clone();
-        permit.spawn(move || {
-            recover_lock(NAME, &inner).refresh_nvml();
-        });
+        sweep::dispatch(&self.worker, &self.inner, NvidiaInner::refresh_nvml);
     }
 }
 
@@ -501,6 +509,7 @@ impl NvidiaInner {
     // drive at once).
     fn refresh_nvml(&mut self) {
         let guard = GPU_NVIDIA_ACQ.acquire();
+        let mut collected = Collected::new();
 
         for id in 0..self.devices {
             if let Ok(device) = self.nvml.device_by_index(id as _) {
@@ -509,7 +518,7 @@ impl NvidiaInner {
                  */
 
                 if let Ok(v) = device.total_energy_consumption() {
-                    GPU_ENERGY_CONSUMPTION.set(id, v as _);
+                    collected.counter(&GPU_ENERGY_CONSUMPTION, id, v);
                 }
 
                 /*
@@ -517,7 +526,7 @@ impl NvidiaInner {
                  */
 
                 if let Ok(v) = device.power_usage() {
-                    GPU_POWER_USAGE.set(id, v as _);
+                    collected.gauge(&GPU_POWER_USAGE, id, v as _);
                 }
 
                 /*
@@ -525,7 +534,7 @@ impl NvidiaInner {
                  */
 
                 if let Ok(v) = device.temperature(TemperatureSensor::Gpu) {
-                    GPU_TEMPERATURE.set(id, v as _);
+                    collected.gauge(&GPU_TEMPERATURE, id, v as _);
                 }
 
                 /*
@@ -555,14 +564,14 @@ impl NvidiaInner {
                         .pcie_throughput(PcieUtilCounter::Receive)
                         .map(|v| v as i64 * KB)
                     {
-                        GPU_PCIE_THROUGHPUT_RX.set(id, v);
+                        collected.gauge(&GPU_PCIE_THROUGHPUT_RX, id, v);
                     }
 
                     if let Ok(v) = device
                         .pcie_throughput(PcieUtilCounter::Send)
                         .map(|v| v as i64 * KB)
                     {
-                        GPU_PCIE_THROUGHPUT_TX.set(id, v);
+                        collected.gauge(&GPU_PCIE_THROUGHPUT_TX, id, v);
                     }
 
                     if let Ok(link_width) = device.current_pcie_link_width() {
@@ -580,7 +589,7 @@ impl NvidiaInner {
 
                             if v > 0 {
                                 let v = v * link_width as i64;
-                                GPU_PCIE_BANDWIDTH.set(id, v as _);
+                                collected.gauge(&GPU_PCIE_BANDWIDTH, id, v as _);
                             }
                         }
                     }
@@ -591,8 +600,8 @@ impl NvidiaInner {
                  */
 
                 if let Ok(memory_info) = device.memory_info() {
-                    GPU_MEMORY_FREE.set(id, memory_info.free as _);
-                    GPU_MEMORY_USED.set(id, memory_info.used as _);
+                    collected.gauge(&GPU_MEMORY_FREE, id, memory_info.free as _);
+                    collected.gauge(&GPU_MEMORY_USED, id, memory_info.used as _);
                 }
 
                 /*
@@ -600,19 +609,19 @@ impl NvidiaInner {
                  */
 
                 if let Ok(frequency) = device.clock_info(Clock::Graphics).map(|f| f as i64 * MHZ) {
-                    GPU_CLOCK_GRAPHICS.set(id, frequency);
+                    collected.gauge(&GPU_CLOCK_GRAPHICS, id, frequency);
                 }
 
                 if let Ok(frequency) = device.clock_info(Clock::SM).map(|f| f as i64 * MHZ) {
-                    GPU_CLOCK_COMPUTE.set(id, frequency);
+                    collected.gauge(&GPU_CLOCK_COMPUTE, id, frequency);
                 }
 
                 if let Ok(frequency) = device.clock_info(Clock::Memory).map(|f| f as i64 * MHZ) {
-                    GPU_CLOCK_MEMORY.set(id, frequency);
+                    collected.gauge(&GPU_CLOCK_MEMORY, id, frequency);
                 }
 
                 if let Ok(frequency) = device.clock_info(Clock::Video).map(|f| f as i64 * MHZ) {
-                    GPU_CLOCK_VIDEO.set(id, frequency);
+                    collected.gauge(&GPU_CLOCK_VIDEO, id, frequency);
                 }
 
                 /*
@@ -637,8 +646,8 @@ impl NvidiaInner {
                 // zero global-memory duty cycle there is the expected reading
                 // rather than a broken counter.
                 if let Ok(utilization) = device.utilization_rates() {
-                    GPU_UTILIZATION.set(id, utilization.gpu as i64);
-                    GPU_MEMORY_UTILIZATION.set(id, utilization.memory as i64);
+                    collected.gauge(&GPU_UTILIZATION, id, utilization.gpu as i64);
+                    collected.gauge(&GPU_MEMORY_UTILIZATION, id, utilization.memory as i64);
                 }
 
                 /*
@@ -651,7 +660,7 @@ impl NvidiaInner {
                 // leaves its metrics absent for this sample; an engine that
                 // answered 0 is recorded as 0. See `video.rs` for the mapping
                 // and docs/metrics.md for what NVML cannot tell apart.
-                write_video(id, &read_video(&self.nvml, &device, self.encoder[id]));
+                collected.video(id, read_video(&self.nvml, &device, self.encoder[id]));
 
                 /*
                  * GPM metrics (Hopper+)
@@ -687,28 +696,53 @@ impl NvidiaInner {
                                 for result in results.into_iter().flatten() {
                                     match result.metric_id {
                                         GpmMetricId::SmUtil => {
-                                            GPU_SM_UTILIZATION.set(id, result.value as i64);
+                                            collected.gauge(
+                                                &GPU_SM_UTILIZATION,
+                                                id,
+                                                result.value as i64,
+                                            );
                                         }
                                         GpmMetricId::SmOccupancy => {
-                                            GPU_SM_OCCUPANCY.set(id, result.value as i64);
+                                            collected.gauge(
+                                                &GPU_SM_OCCUPANCY,
+                                                id,
+                                                result.value as i64,
+                                            );
                                         }
                                         GpmMetricId::DramBwUtil => {
-                                            GPU_DRAM_BW_UTILIZATION.set(id, result.value as i64);
+                                            collected.gauge(
+                                                &GPU_DRAM_BW_UTILIZATION,
+                                                id,
+                                                result.value as i64,
+                                            );
                                         }
                                         GpmMetricId::AnyTensorUtil => {
-                                            GPU_TENSOR_UTILIZATION.set(id, result.value as i64);
+                                            collected.gauge(
+                                                &GPU_TENSOR_UTILIZATION,
+                                                id,
+                                                result.value as i64,
+                                            );
                                         }
                                         GpmMetricId::HmmaTensorUtil => {
-                                            GPU_TENSOR_UTILIZATION_HMMA
-                                                .set(id, result.value as i64);
+                                            collected.gauge(
+                                                &GPU_TENSOR_UTILIZATION_HMMA,
+                                                id,
+                                                result.value as i64,
+                                            );
                                         }
                                         GpmMetricId::ImmaTensorUtil => {
-                                            GPU_TENSOR_UTILIZATION_IMMA
-                                                .set(id, result.value as i64);
+                                            collected.gauge(
+                                                &GPU_TENSOR_UTILIZATION_IMMA,
+                                                id,
+                                                result.value as i64,
+                                            );
                                         }
                                         GpmMetricId::DfmaTensorUtil => {
-                                            GPU_TENSOR_UTILIZATION_DFMA
-                                                .set(id, result.value as i64);
+                                            collected.gauge(
+                                                &GPU_TENSOR_UTILIZATION_DFMA,
+                                                id,
+                                                result.value as i64,
+                                            );
                                         }
                                         _ => {}
                                     }
@@ -724,10 +758,15 @@ impl NvidiaInner {
                 // its video gauges are unset rather than repeating the last
                 // reading under this refresh's window. The older metrics
                 // above keep their last value.
-                write_video(id, &video::Readings::NONE);
+                collected.video(id, video::Readings::NONE);
             }
         }
 
+        // Values are collected during the sweep and written together at the
+        // end, because the pass that dispatches a sweep builds its snapshot
+        // while the sweep runs. A snapshot taken during these few writes can
+        // still see some of them and not others.
+        collected.publish(write_video);
         guard.finish();
     }
 }

@@ -1468,12 +1468,16 @@ measured; at that cost per GPU, eight would take about 0.42 s.
 
 So the sweep does not run on the scrape cycle. At most once per `interval`
 (default 1s) a refresh dispatches the sweep to a blocking thread and returns
-without waiting for it; the values served are those of the last sweep that
-completed, and the poll that starts a sweep serves the one before it. A
-scrape arriving up to 50ms early counts as due, so timer jitter does not
-make a consumer polling at `interval` miss sweeps. A sweep that runs longer
-than the interval is followed by the next one on the first refresh after it
-finishes. Set the interval in the sampler's section:
+without waiting for it. The sweep collects its values and writes them
+together when it ends, so the values served are those of the last sweep that
+completed, and the poll that starts a sweep serves the one before it. The
+first poll after the agent starts begins the first sweep and has no values
+for these metrics. A scrape arriving up to 50ms early counts as due, so timer
+jitter does not make a consumer polling at `interval` miss sweeps. A sweep
+that runs longer than the interval is followed by the next one on the first
+refresh after it finishes. A sweep still running after three intervals
+or 10 s, whichever is longer, is logged at the next poll, and the sampler is
+reported degraded until it returns. Set the interval in the sampler's section:
 
 ```toml
 [samplers.gpu_nvidia]
@@ -1482,17 +1486,23 @@ interval = "1s"
 
 At a 1 s recording interval with the default, each recorded value comes
 from the sweep the previous poll started, about one second earlier, as long
-as a sweep finishes before the next poll. A consumer polling faster than the
-interval sees the same values repeated. The acquisition window
-(`gpu_nvidia_devices`) brackets the NVML calls of the sweep, so it says when
-the values were read, not when they were served.
+as a sweep finishes before the next poll. A scrape faster than the interval
+returns the same values again; a recording has one row per completed sweep.
+The acquisition window (`gpu_nvidia_devices`) brackets the NVML calls of the
+sweep, so it says when the values were read, not when they were served.
+
+For a sweep shorter than the interval and a consumer that polls regularly,
+a value can be up to about one interval, plus one consumer period, plus one
+sweep old. A consumer slower than the interval reads values about one of its
+own periods old, and the first poll after a time with no consumer reads
+values from before it.
 
 `gpu_pcie_throughput` is NVML's own sample over about 20 ms inside the call,
-not an average over the interval; a burst between two sweeps is not seen. A
-value can be up to about one interval, plus one consumer period, plus one
-sweep old. The GPM metrics (Hopper and later) are computed between two
-consecutive sweeps, so each covers the time between them: about one
-interval when consumers poll at least that often.
+not an average over the interval; a burst between two sweeps is not seen.
+The GPM metrics (Hopper and later) are computed between two consecutive
+sweeps, so each covers the time between them: between about one interval
+and one interval plus one consumer period, when consumers poll at least once
+per interval.
 
 #### Video engines
 

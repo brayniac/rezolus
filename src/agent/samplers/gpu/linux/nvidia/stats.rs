@@ -50,14 +50,14 @@ pub static GPU_PCIE_BANDWIDTH: GaugeGroup = GaugeGroup::new(MAX_GPUS);
 
 #[metric(
     name = "gpu_pcie_throughput",
-    description = "The PCIe receive throughput in Bytes/s, as NVML sampled it over ~20 ms during the last completed sweep (not an average over the sweep interval). The value can be up to about one sweep interval, plus one consumer period, plus one sweep old.",
+    description = "The PCIe receive throughput in Bytes/s, as NVML sampled it over ~20 ms during the last completed sweep (not an average over the sweep interval). For a consumer polling regularly, the value can be up to about one sweep interval, plus one consumer period, plus one sweep old.",
     metadata = { vendor = "nvidia", direction = "receive", unit = "bytes/second", acq_group = "gpu_nvidia_devices" }
 )]
 pub static GPU_PCIE_THROUGHPUT_RX: GaugeGroup = GaugeGroup::new(MAX_GPUS);
 
 #[metric(
     name = "gpu_pcie_throughput",
-    description = "The PCIe transmit throughput in Bytes/s, as NVML sampled it over ~20 ms during the last completed sweep (not an average over the sweep interval). The value can be up to about one sweep interval, plus one consumer period, plus one sweep old.",
+    description = "The PCIe transmit throughput in Bytes/s, as NVML sampled it over ~20 ms during the last completed sweep (not an average over the sweep interval). For a consumer polling regularly, the value can be up to about one sweep interval, plus one consumer period, plus one sweep old.",
     metadata = { vendor = "nvidia", direction = "transmit", unit = "bytes/second", acq_group = "gpu_nvidia_devices" }
 )]
 pub static GPU_PCIE_THROUGHPUT_TX: GaugeGroup = GaugeGroup::new(MAX_GPUS);
