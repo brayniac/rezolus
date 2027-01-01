@@ -37,7 +37,8 @@ const OPT_IN_SAMPLERS: &[&str] = &[
 
 /// Parts of samplers that were not merged from older ones, each on by default:
 /// a source the sampler can leave out.
-const SAMPLER_PARTS: &[(&str, &[&str])] = &[("hw_sensors", &["corsair_axi"])];
+const SAMPLER_PARTS: &[(&str, &[&str])] =
+    &[("ext4_ops", &["lookup"]), ("hw_sensors", &["corsair_axi"])];
 
 /// An old sampler, the part of the merged sampler it became, and whether it
 /// had a per-cgroup path (so its `cgroup_attribution` carries over).
@@ -978,6 +979,19 @@ mod tests {
         let c = config("[samplers.cpu_usage]\ncorsair_axi = false\n");
         let w = c.unknown_names();
         assert!(w.len() == 1 && w[0].contains("corsair_axi"), "{w:?}");
+    }
+
+    #[test]
+    fn ext4_ops_times_lookup_unless_turned_off() {
+        let c = config("[samplers.ext4_ops]\nenabled = true\n");
+        assert!(c.part("ext4_ops", "lookup"));
+        let c = config("[samplers.ext4_ops]\nenabled = true\nlookup = false\n");
+        assert!(c.enabled("ext4_ops"));
+        assert!(!c.part("ext4_ops", "lookup"));
+        assert!(c.unknown_names().is_empty(), "{:?}", c.unknown_names());
+        let c = config("[samplers.xfs_log]\nlookup = false\n");
+        let w = c.unknown_names();
+        assert!(w.len() == 1 && w[0].contains("lookup"), "{w:?}");
     }
 
     #[test]

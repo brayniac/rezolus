@@ -255,3 +255,22 @@ pub static EXT4_BITMAP_LOADS_BLOCK: CounterGroup = CounterGroup::new(MAX_FILESYS
     metadata = { unit = "operations", kind = "inode", acq_group = "ext4_alloc_counters" }
 )]
 pub static EXT4_BITMAP_LOADS_INODE: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+/*
+ * directory index (htree) growth: blocks added to hash-indexed directories,
+ * by what filled up. fentry on do_split and ext4_append; see mod.bpf.c.
+ */
+
+#[metric(
+    name = "ext4_dir_splits",
+    description = "Leaf blocks of hash-indexed directories split in two because a new entry did not fit (do_split), including the split that converts a one-block directory to an index: a rate that tracks entries added, whatever the directory layout",
+    metadata = { unit = "operations", kind = "leaf", acq_group = "ext4_alloc_counters" }
+)]
+pub static EXT4_DIR_SPLITS_LEAF: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
+    name = "ext4_dir_splits",
+    description = "Index blocks added to hash-indexed directories (ext4_append from ext4_dx_add_entry): a full index node split in two, or a full root moved down a level. Only a directory of hundreds of leaf blocks, tens of thousands of entries, has a full index node, so this counts the growth of very large directories",
+    metadata = { unit = "operations", kind = "index", acq_group = "ext4_alloc_counters" }
+)]
+pub static EXT4_DIR_SPLITS_INDEX: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);

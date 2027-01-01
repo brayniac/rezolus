@@ -50,6 +50,18 @@ struct ext4_allocation_context___rz {
     __u8 ac_criteria;
 } __attribute__((preserve_access_index));
 
+// The ext4 in-memory inode around the VFS one, for the directory-index flag
+// (EXT4_I(inode)->i_flags, an unsigned long in fs/ext4/ext4.h at v5.8 and
+// v7.4). Only read through CO-RE, like the allocation context above.
+struct ext4_inode_info___rz {
+    unsigned long i_flags;
+    struct inode vfs_inode;
+} __attribute__((preserve_access_index));
+
+// EXT4_INODE_INDEX, the bit of i_flags set on a hash-indexed directory: 12 in
+// fs/ext4/ext4.h at v5.8, v5.15, v6.1, v6.12, v6.18, v7.0 and v7.4.
+#define EXT4_INODE_INDEX 12
+
 // counters: one bank of COUNTER_GROUP_WIDTH per (CPU, filesystem slot); the
 // slot comes from fs_slot() on the superblock's device, 0 for a device the
 // mount table does not know (bpf/filesystems.rs). The order MUST match the
@@ -84,6 +96,8 @@ struct ext4_allocation_context___rz {
 #define C_INODE_LOADS 19
 #define C_BLOCK_BITMAP_LOADS 20
 #define C_INODE_BITMAP_LOADS 21
+#define C_DIR_SPLITS_LEAF 22
+#define C_DIR_SPLITS_INDEX 23
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -315,6 +329,69 @@ int BPF_PROG(ext4_load_inode_bitmap_btf, struct super_block* sb, unsigned long g
 SEC("raw_tp/ext4_load_inode_bitmap")
 int BPF_PROG(ext4_load_inode_bitmap_raw, struct super_block* sb, unsigned long group) {
     counter_incr(fs_slot(sb_dev(sb)), C_INODE_BITMAP_LOADS);
+    return 0;
+}
+
+// Directory index growth: fentry on the two fs/ext4/namei.c functions that
+// add a block to a hash-indexed (htree) directory. Both are static and not
+// in any operations table, so they can be attached to only where the
+// compiler kept them out of line; mod.rs loads the pair only when BTF
+// describes both, and reports them unsupported otherwise.
+//
+// do_split(handle, dir, bh, frame, hinfo) splits one full leaf block of an
+// indexed directory into two, and its first call is ext4_append(handle, dir,
+// &newblock) for the new leaf. ext4_append(handle, inode, block) is the one
+// function that adds a block to a directory; on an indexed directory, the
+// only other caller is ext4_dx_add_entry, for a new index block: a full index
+// node split in two, or a full root moved down a level. (ext4_add_entry's
+// linear append runs only for a directory that is not indexed, and
+// make_indexed_dir calls ext4_append before it sets the index flag.) So an
+// append on an indexed directory is a leaf split if do_split just started on
+// this thread, and an index split otherwise. do_split records the directory
+// under the thread id here and its append takes the record back; nothing
+// runs between the two that could append elsewhere. LRU, so a record whose
+// append was never seen cannot fill the map.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, u32);
+    __type(value, u64);
+} splitting SEC(".maps");
+
+// Whether `inode` is a hash-indexed directory: ext4_test_inode_flag(inode,
+// EXT4_INODE_INDEX), with EXT4_I()'s container_of done through CO-RE.
+static __always_inline bool inode_is_indexed(struct inode* inode) {
+    struct ext4_inode_info___rz* ei =
+        (void*)inode - bpf_core_field_offset(struct ext4_inode_info___rz, vfs_inode);
+    unsigned long flags = BPF_CORE_READ(ei, i_flags);
+
+    return (flags >> EXT4_INODE_INDEX) & 1;
+}
+
+SEC("fentry/do_split")
+int BPF_PROG(do_split_fentry, void* handle, struct inode* dir) {
+    u32 tid = (u32)bpf_get_current_pid_tgid();
+    u64 key = (u64)dir;
+
+    bpf_map_update_elem(&splitting, &tid, &key, BPF_ANY);
+    counter_incr(fs_slot(inode_dev(dir)), C_DIR_SPLITS_LEAF);
+    return 0;
+}
+
+SEC("fentry/ext4_append")
+int BPF_PROG(ext4_append_fentry, void* handle, struct inode* inode) {
+    u32 tid = (u32)bpf_get_current_pid_tgid();
+    u64* rec = bpf_map_lookup_elem(&splitting, &tid);
+
+    if (rec && *rec == (u64)inode) {
+        // do_split's own append: counted as a leaf split there.
+        bpf_map_delete_elem(&splitting, &tid);
+        return 0;
+    }
+
+    if (inode_is_indexed(inode)) {
+        counter_incr(fs_slot(inode_dev(inode)), C_DIR_SPLITS_INDEX);
+    }
     return 0;
 }
 

@@ -27,6 +27,10 @@ pub fn generate(data: &dyn MetricsSource, sections: Vec<Section>) -> View {
         allocator(&mut view);
     }
 
+    if has_metric(data, "ext4_dir_splits") {
+        directory_index(&mut view);
+    }
+
     if has_metric(data, "ext4_ops") {
         operations(&mut view);
     }
@@ -69,6 +73,27 @@ fn operations(view: &mut View) {
             "Rename",
             "rename calls (ext4_rename2). A write path whose durability ends at a rename that is \
              not itself fsynced pays for it here.",
+        ),
+        (
+            "lookup",
+            "Lookup",
+            "lookups of names not in the dentry cache (ext4_lookup), found or not: the directory \
+             search, and reading the inode when the name exists. Latency rising at a steady \
+             call rate points at the directory (a large or fragmented index) or a cold inode \
+             table; a name that does not exist is not an error.",
+        ),
+        (
+            "create",
+            "Create",
+            "regular-file creates (ext4_create): open with O_CREAT of a new name, or mknod of a \
+             regular file. The entry is added to the directory here, so a directory index split \
+             lands in this latency.",
+        ),
+        (
+            "mkdir",
+            "Mkdir",
+            "mkdir calls (ext4_mkdir): a new inode and directory block, and an entry in the \
+             parent.",
         ),
     ] {
         let sg = ops.subgroup(title);
@@ -113,6 +138,31 @@ fn operations(view: &mut View) {
     }
 
     view.group(ops);
+}
+
+/// Directory index (htree) growth from `ext4_alloc`: blocks added to
+/// hash-indexed directories, by what filled up.
+fn directory_index(view: &mut View) {
+    let mut index = Group::new("Directory Index", "directory-index");
+
+    let splits = index.subgroup("Splits");
+    splits.describe(
+        "Blocks added to hash-indexed directories. A leaf split moves half a full block of \
+         entries to a new block; its rate tracks entries added, however the files are spread \
+         over directories. An index split adds an index block (a full index node split, or a \
+         full root moved down a level), which only a directory of tens of thousands of entries \
+         reaches: a rate above zero says some directory is large enough for its index to grow.",
+    );
+    splits.plot_promql(
+        Plot::counter("Leaf Splits", "dir-splits-leaf", Unit::Count),
+        "sum by (mount) (irate(ext4_dir_splits{kind=\"leaf\"}[5m]))".to_string(),
+    );
+    splits.plot_promql(
+        Plot::counter("Index Splits", "dir-splits-index", Unit::Count),
+        "sum by (mount) (irate(ext4_dir_splits{kind=\"index\"}[5m]))".to_string(),
+    );
+
+    view.group(index);
 }
 
 /// Write amplification, term by term: what applications wrote, what
@@ -512,7 +562,9 @@ mod tests {
     fn operations_render_per_op_with_mean_latency_by_mount() {
         let view = generate(&store_with(&["ext4_ops"]), vec![]);
         let j = json(&view);
-        for op in ["fsync", "unlink", "write", "rename"] {
+        for op in [
+            "fsync", "unlink", "write", "rename", "lookup", "create", "mkdir",
+        ] {
             assert!(
                 j.contains(&format!("ext4_op_latency{{op=\"{op}\"}}")),
                 "{op} latency"
@@ -530,6 +582,22 @@ mod tests {
             !j.contains("\"Write Path\""),
             "no write-path term in this recording"
         );
+    }
+
+    #[test]
+    fn directory_splits_render_by_kind_only_when_recorded() {
+        let view = generate(&store_with(&["ext4_dir_splits"]), vec![]);
+        let j = json(&view);
+        for kind in ["leaf", "index"] {
+            assert!(
+                j.contains(&format!(
+                    "sum by (mount) (irate(ext4_dir_splits{{kind=\"{kind}\"}}[5m]))"
+                )),
+                "{kind} splits"
+            );
+        }
+        let view = generate(&store_with(&["ext4_allocations"]), vec![]);
+        assert!(!json(&view).contains("ext4_dir_splits"));
     }
 
     #[test]

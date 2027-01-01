@@ -1036,8 +1036,9 @@ BPF sampler on ext4's block allocator and the metadata reads around it.
 Reports each extent allocation's requested versus returned length, the block
 groups scanned and the criterion the allocator finished at, blocks freed,
 inodes allocated and freed, writeback passes with their pages written and
-skipped, discards and preallocation releases, and the synchronous inode-table
-and bitmap reads that land on the calling thread. Counters are per filesystem
+skipped, discards and preallocation releases, the synchronous inode-table
+and bitmap reads that land on the calling thread, and blocks added to
+hash-indexed directories. Counters are per filesystem
 exactly as `ext4_journal`'s are (`mount`, `fstype`, `devnum`, `block_device`,
 plus `mount="other"`); `ext4_allocation_size` is host-wide. Same
 kernel-support rule as `ext4_journal`: the allocator hook reads
@@ -1050,6 +1051,26 @@ than requested, more block groups scanned per allocation, and a rising share
 of allocations finishing at the slow criteria. `ext4_inode_loads` fires once
 per inode-table block read from the device, so it is the rate of synchronous
 metadata reads a cold inode cache imposes on `stat` and atime updates.
+
+`ext4_dir_splits` counts blocks added to hash-indexed (htree) directories,
+from `fentry` on two static functions in `fs/ext4/namei.c`: `do_split`, which
+splits a full leaf block in two (`kind="leaf"`), and `ext4_append`, which adds
+a block to a directory and on an indexed directory is called for the new leaf
+of a `do_split` or, from `ext4_dx_add_entry`, for a new index block: a full
+index node split in two, or a full root moved down a level (`kind="index"`).
+Leaf splits track entries added whatever the layout: one directory of a
+million files and a thousand directories of a thousand each split about as
+many leaves. Index splits start only once one directory has hundreds of leaf
+blocks (tens of thousands of entries, depending on name length), so a rate
+above zero says some directory's index is growing, and it is the one that
+separates a single huge directory from a wide tree. The splits that start are
+counted, including any that then fail for want of space. Both functions are
+static, so whether they can be attached to depends on the compiler keeping
+them out of line; both were in BTF in every distribution kernel checked (Debian
+6.12 amd64 and arm64, 6.18 and 7.3; Ubuntu 6.8 and 7.0; Amazon Linux 2023
+6.12 and 6.18). Where either is not, or `fentry` cannot attach (aarch64 before
+6.4, no module BTF), the two programs are not loaded, `ext4_dir_splits` reads
+0, and `rezolus status` names them.
 
 | Metric | Description | Metadata |
 |--------|-------------|----------|
@@ -1068,17 +1089,34 @@ metadata reads a cold inode cache imposes on `stat` and atime updates.
 | `ext4_preallocation_discarded_blocks` | Preallocated blocks released, summed | |
 | `ext4_inode_loads` | Inode-table reads from the device because an inode was not cached (`ext4_load_inode`), each a synchronous read of up to `inode_readahead_blks` blocks (32 by default), so 20,000 cold `stat`s cost about 40 reads on a fresh filesystem | |
 | `ext4_bitmap_loads` | Block-allocation bitmaps (including the allocator's prefetches) and inode-allocation bitmaps read from the device | `kind={block,inode}` |
+| `ext4_dir_splits` | Blocks added to hash-indexed directories: a full leaf block split in two (`do_split`), or an index block added for a full index node or root | `kind={leaf,index}` |
 
 ### ext4_ops
 
 BPF sampler that times ext4's request-path operations from the calling
-thread's side: how long each fsync, unlink, write and rename held the thread
-inside the filesystem, per filesystem and per cgroup. fsync and unlink are the
-`ext4_sync_file_enter`/`_exit` and `ext4_unlink_enter`/`_exit` tracepoints;
-write and rename have no tracepoints and are `fentry`/`fexit` on
-`ext4_file_write_iter` and `ext4_rename2`. The start timestamp lives in task
-local storage, one slot per operation, so an O_SYNC write's inner fsync does
-not lose the outer write's timing.
+thread's side: how long each fsync, unlink, write, rename, lookup, create and
+mkdir held the thread inside the filesystem, per filesystem and per cgroup.
+fsync and unlink are the `ext4_sync_file_enter`/`_exit` and
+`ext4_unlink_enter`/`_exit` tracepoints; the others have no tracepoints and
+are `fentry`/`fexit` on `ext4_file_write_iter`, `ext4_rename2`,
+`ext4_lookup`, `ext4_create` and `ext4_mkdir`. The start timestamp lives in
+task local storage, one slot per operation, so an O_SYNC write's inner fsync
+does not lose the outer write's timing.
+
+The directory operations are what the VFS calls on an ext4 directory:
+`lookup` when a name is not in the dentry cache (found or not: a name that
+does not exist is a successful lookup, not an error), `create` for a new
+regular file (open with `O_CREAT` of a name that does not exist, or `mknod`
+of a regular file), and `mkdir`. A file made by `O_TMPFILE`, `mknod` of a
+device, FIFO or socket, `symlink` or `link` is not counted as a create.
+Creating a file runs a lookup first (the negative one that finds the name
+free) and then the create, so both count it. Lookup is the one operation here
+whose rate follows the dentry cache rather than the application: on a tree
+larger than the cache it runs on most opens and `stat`s. It costs what the
+other operations do per call (the same two programs' shape: 31 instructions
+at entry, 88 at exit with `cgroup_attribution` off), and it can be left out
+with `lookup = false` in the sampler's section, which leaves its programs
+unloaded and its series at 0.
 
 **Opt-in.** Both probes of a pair run on the request path once per call, so
 this is the most expensive of the ext4 samplers: measured at +4,070
@@ -1114,16 +1152,20 @@ Kernel support: task local storage became usable from tracing programs in
 5.12, and `fentry` on a module's functions needs module BTF (5.11), so the
 sampler needs 5.12 or later. The sampler probes both at init (the helper with
 libbpf's probe, the tracepoints in BTF) and on an older kernel `rezolus
-status` shows it unsupported rather than failed. `ext4_rename2` has taken six arguments since 5.12; the sampler
-confirms that from BTF and disables the rename pair on any other count. If
-fentry cannot attach to `ext4_file_write_iter` or `ext4_rename2` (not in BTF,
-or aarch64 before 6.4), that operation's histogram stays empty and its
-counters read 0 while the rest run, and `rezolus status` shows the sampler
-unsupported and names the operation.
+status` shows it unsupported rather than failed. A trampoline program reads
+arguments and the return value by position, so the sampler reads each
+function's signature from BTF and loads only an exit program written for it:
+`ext4_rename2` with six arguments (since 5.12), `ext4_lookup` with three,
+`ext4_create` with five (5.12 to 7.2) or four (7.3 on, without `excl`), and
+`ext4_mkdir` with four, returning `int` (through 6.14) or a dentry pointer
+(6.15 on). If fentry cannot attach to one of the functions (not in BTF, or
+aarch64 before 6.4) or its signature is none of these, that operation's
+histogram stays empty and its counters read 0 while the rest run, and
+`rezolus status` shows the sampler unsupported and names the operation.
 
 | Metric | Description | Metadata |
 |--------|-------------|----------|
-| `ext4_op_latency` | Distribution of the time a call held the calling thread inside ext4, in nanoseconds | `op={fsync,unlink,write,rename}` |
+| `ext4_op_latency` | Distribution of the time a call held the calling thread inside ext4, in nanoseconds | `op={fsync,unlink,write,rename,lookup,create,mkdir}` |
 | `ext4_ops` | Calls that completed | `op`, `mount`, `fstype`, `devnum`, `block_device` |
 | `ext4_op_time` | Nanoseconds the calls held their threads, summed; over `ext4_ops` it is the mean latency | `op`, `mount`, ... |
 | `ext4_op_errors` | Calls that returned an error | `op`, `mount`, ... |

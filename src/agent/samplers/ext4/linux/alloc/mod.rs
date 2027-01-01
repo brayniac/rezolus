@@ -40,6 +40,7 @@ use stats::*;
 
 use crate::agent::*;
 
+use metriken::CounterGroup;
 use std::sync::Arc;
 
 /// Every hook: the tracepoint name, its `tp_btf` and `raw_tp` program names,
@@ -135,7 +136,88 @@ static FS_IDENTITY_GROUPS: &[&[&dyn metriken::group::SlotMetadata]] = &[&[
     &EXT4_INODE_LOADS,
     &EXT4_BITMAP_LOADS_BLOCK,
     &EXT4_BITMAP_LOADS_INODE,
+    &EXT4_DIR_SPLITS_LEAF,
+    &EXT4_DIR_SPLITS_INDEX,
 ]];
+
+/// The directory-split pair: the function, its program, and the arity the
+/// program was written against. Each program reads the inode in the second
+/// argument, which both functions have taken there since 5.8 (fs/ext4/namei.c
+/// at v5.8, v5.15, v6.1, v6.12, v6.18, v7.0 and v7.4).
+const SPLIT_HOOKS: &[(&str, &str, u32)] = &[
+    ("do_split", "do_split_fentry", 5),
+    ("ext4_append", "ext4_append_fentry", 3),
+];
+
+const SPLIT_LABEL: &str = "directory index splits";
+
+/// Whether to load the directory-split pair, given each function's arity
+/// where `fentry` can attach to it (`None` where it cannot): both programs
+/// or neither, since an append is classified as a leaf split only by the
+/// record do_split's program leaves. Returns the (program, label) pairs
+/// required and the (program, label, reason) triples unavailable.
+#[allow(clippy::type_complexity)]
+fn select_split_programs(
+    arities: &[Option<u32>],
+) -> (
+    Vec<(&'static str, &'static str)>,
+    Vec<(&'static str, &'static str, &'static str)>,
+) {
+    let usable = SPLIT_HOOKS.len() == arities.len()
+        && SPLIT_HOOKS
+            .iter()
+            .zip(arities)
+            .all(|((_, _, want), got)| *got == Some(*want));
+
+    if usable {
+        (
+            SPLIT_HOOKS
+                .iter()
+                .map(|(_, prog, _)| (*prog, SPLIT_LABEL))
+                .collect(),
+            Vec::new(),
+        )
+    } else {
+        const REASON: &str = "fentry cannot attach to do_split and ext4_append with the 
+                              arguments the programs read on this kernel";
+        (
+            Vec::new(),
+            SPLIT_HOOKS
+                .iter()
+                .map(|(_, prog, _)| (*prog, SPLIT_LABEL, REASON))
+                .collect(),
+        )
+    }
+}
+
+/// The per-filesystem counters, in the order of the C_* indices in
+/// mod.bpf.c (the tests check the directory-split pair against them).
+static COUNTERS: &[&CounterGroup] = &[
+    &EXT4_ALLOCATIONS,
+    &EXT4_ALLOCATION_BLOCKS_REQUESTED,
+    &EXT4_ALLOCATION_BLOCKS_ALLOCATED,
+    &EXT4_ALLOCATION_GROUPS_SCANNED,
+    &EXT4_ALLOCATIONS_CR0,
+    &EXT4_ALLOCATIONS_CR1,
+    &EXT4_ALLOCATIONS_CR2,
+    &EXT4_ALLOCATIONS_CR3,
+    &EXT4_ALLOCATIONS_CR4,
+    &EXT4_FREED_BLOCKS,
+    &EXT4_INODES_ALLOCATED,
+    &EXT4_INODES_FREED,
+    &EXT4_WRITEPAGES,
+    &EXT4_WRITEPAGES_PAGES_WRITTEN,
+    &EXT4_WRITEPAGES_PAGES_SKIPPED,
+    &EXT4_WRITEPAGES_ERRORS,
+    &EXT4_TRIMMED_BLOCKS,
+    &EXT4_PREALLOCATION_DISCARDS,
+    &EXT4_PREALLOCATION_DISCARDED_BLOCKS,
+    &EXT4_INODE_LOADS,
+    &EXT4_BITMAP_LOADS_BLOCK,
+    &EXT4_BITMAP_LOADS_INODE,
+    &EXT4_DIR_SPLITS_LEAF,
+    &EXT4_DIR_SPLITS_INDEX,
+];
 
 /// Kernel modules this sampler needs loaded; see `samplers::deferred`.
 const MODULES: &[&str] = &["ext4"];
@@ -153,31 +235,7 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
         return Ok(None);
     }
 
-    // Order MUST match the C_* indices in mod.bpf.c.
-    let counters = vec![
-        &EXT4_ALLOCATIONS,
-        &EXT4_ALLOCATION_BLOCKS_REQUESTED,
-        &EXT4_ALLOCATION_BLOCKS_ALLOCATED,
-        &EXT4_ALLOCATION_GROUPS_SCANNED,
-        &EXT4_ALLOCATIONS_CR0,
-        &EXT4_ALLOCATIONS_CR1,
-        &EXT4_ALLOCATIONS_CR2,
-        &EXT4_ALLOCATIONS_CR3,
-        &EXT4_ALLOCATIONS_CR4,
-        &EXT4_FREED_BLOCKS,
-        &EXT4_INODES_ALLOCATED,
-        &EXT4_INODES_FREED,
-        &EXT4_WRITEPAGES,
-        &EXT4_WRITEPAGES_PAGES_WRITTEN,
-        &EXT4_WRITEPAGES_PAGES_SKIPPED,
-        &EXT4_WRITEPAGES_ERRORS,
-        &EXT4_TRIMMED_BLOCKS,
-        &EXT4_PREALLOCATION_DISCARDS,
-        &EXT4_PREALLOCATION_DISCARDED_BLOCKS,
-        &EXT4_INODE_LOADS,
-        &EXT4_BITMAP_LOADS_BLOCK,
-        &EXT4_BITMAP_LOADS_INODE,
-    ];
+    let counters = COUNTERS.to_vec();
 
     // Per hook, keep the tp_btf twin only when the kernel's BTF (vmlinux or a
     // module's) carries that tracepoint; otherwise the raw_tp twin. See
@@ -194,6 +252,25 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
             required.push((raw, label));
         }
     }
+
+    // do_split and ext4_append are static and called directly, so they are
+    // attachable only where the compiler kept them out of line; BTF says.
+    let arities: Vec<Option<u32>> = SPLIT_HOOKS
+        .iter()
+        .map(|(function, _, _)| {
+            Some(*function)
+                .filter(|function| kernel_can_fentry(function))
+                .and_then(kernel_btf_func_arg_count)
+        })
+        .collect();
+    let (split_required, split_unavailable) = select_split_programs(&arities);
+    if !split_unavailable.is_empty() {
+        info!(
+            "{NAME}: fentry cannot attach to do_split and ext4_append as the programs expect 
+             ({arities:?}); ext4_dir_splits reads 0"
+        );
+    }
+    required.extend(split_required);
 
     let bpf = BpfBuilder::new(
         &config,
@@ -220,6 +297,7 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
     )
     .disabled_programs(&disabled)
     .required_programs(&required)
+    .unavailable_programs(&split_unavailable)
     .build()?;
 
     Ok(Some(Box::new(bpf)))
@@ -274,5 +352,55 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), total);
         assert_eq!(total, 2 * HOOKS.len());
+    }
+
+    /// The split pair loads together on the arities the programs read, and
+    /// on anything else neither loads: an append is told from a leaf split
+    /// only by do_split's record.
+    #[test]
+    fn split_programs_load_together_or_not_at_all() {
+        let (required, unavailable) = select_split_programs(&[Some(5), Some(3)]);
+        assert_eq!(required.len(), 2);
+        assert!(unavailable.is_empty());
+
+        for arities in [
+            [None, Some(3)],
+            [Some(5), None],
+            [Some(4), Some(3)],
+            [Some(5), Some(4)],
+            [None, None],
+        ] {
+            let (required, unavailable) = select_split_programs(&arities);
+            assert!(required.is_empty(), "{arities:?}");
+            let names: Vec<_> = unavailable.iter().map(|(p, _, _)| *p).collect();
+            assert_eq!(
+                names,
+                ["do_split_fentry", "ext4_append_fentry"],
+                "{arities:?}"
+            );
+        }
+    }
+
+    /// The counter vec ends with the two split kinds, at the indices
+    /// mod.bpf.c's C_DIR_SPLITS_LEAF and C_DIR_SPLITS_INDEX name.
+    #[test]
+    fn split_counters_are_at_the_bpf_indices() {
+        let src = include_str!("mod.bpf.c");
+        let index = |name: &str| -> usize {
+            let line = src
+                .lines()
+                .find(|l| l.starts_with(&format!("#define {name} ")))
+                .unwrap_or_else(|| panic!("{name} not defined"));
+            line.split_whitespace().nth(2).unwrap().parse().unwrap()
+        };
+        let at = |i: usize| COUNTERS[i] as *const CounterGroup as *const ();
+        assert_eq!(
+            at(index("C_DIR_SPLITS_LEAF")),
+            &EXT4_DIR_SPLITS_LEAF as *const CounterGroup as *const ()
+        );
+        assert_eq!(
+            at(index("C_DIR_SPLITS_INDEX")),
+            &EXT4_DIR_SPLITS_INDEX as *const CounterGroup as *const ()
+        );
     }
 }

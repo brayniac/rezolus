@@ -724,6 +724,52 @@
       ]
     },
     {
+      "name": "Directory Index",
+      "id": "directory-index",
+      "subgroups": [
+        {
+          "name": "Splits",
+          "description": "Blocks added to hash-indexed directories. A leaf split moves half a full block of entries to a new block; its rate tracks entries added, however the files are spread over directories. An index split adds an index block (a full index node split, or a full root moved down a level), which only a directory of tens of thousands of entries reaches: a rate above zero says some directory is large enough for its index to grow.",
+          "plots": [
+            {
+              "data": [],
+              "opts": {
+                "title": "Leaf Splits",
+                "id": "dir-splits-leaf",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "count",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_dir_splits{kind=\"leaf\"}[5m]))"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Index Splits",
+                "id": "dir-splits-index",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "count",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_dir_splits{kind=\"index\"}[5m]))"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "Operations",
       "id": "operations",
       "subgroups": [
@@ -1057,6 +1103,243 @@
                 }
               },
               "promql_query": "sum by (mount) (irate(ext4_op_errors{op=\"rename\"}[5m]))"
+            }
+          ]
+        },
+        {
+          "name": "Lookup",
+          "description": "lookups of names not in the dentry cache (ext4_lookup), found or not: the directory search, and reading the inode when the name exists. Latency rising at a steady call rate points at the directory (a large or fragmented index) or a cold inode table; a name that does not exist is not an error.",
+          "plots": [
+            {
+              "data": [],
+              "opts": {
+                "title": "Lookup Latency",
+                "id": "op-lookup-latency",
+                "type": "histogram",
+                "subtype": "percentiles",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "time",
+                  "precision": 2,
+                  "log_scale": true,
+                  "range": {
+                    "min": 0.0,
+                    "max": 100000000000.0
+                  },
+                  "value_label": null
+                }
+              },
+              "promql_query": "ext4_op_latency{op=\"lookup\"}"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Lookup Calls",
+                "id": "op-lookup-calls",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "count",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_ops{op=\"lookup\"}[5m]))"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Lookup Mean Latency",
+                "id": "op-lookup-mean",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "time",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_op_time{op=\"lookup\"}[5m])) / sum by (mount) (irate(ext4_ops{op=\"lookup\"}[5m]))"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Lookup Errors",
+                "id": "op-lookup-errors",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "count",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_op_errors{op=\"lookup\"}[5m]))"
+            }
+          ]
+        },
+        {
+          "name": "Create",
+          "description": "regular-file creates (ext4_create): open with O_CREAT of a new name, or mknod of a regular file. The entry is added to the directory here, so a directory index split lands in this latency.",
+          "plots": [
+            {
+              "data": [],
+              "opts": {
+                "title": "Create Latency",
+                "id": "op-create-latency",
+                "type": "histogram",
+                "subtype": "percentiles",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "time",
+                  "precision": 2,
+                  "log_scale": true,
+                  "range": {
+                    "min": 0.0,
+                    "max": 100000000000.0
+                  },
+                  "value_label": null
+                }
+              },
+              "promql_query": "ext4_op_latency{op=\"create\"}"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Create Calls",
+                "id": "op-create-calls",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "count",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_ops{op=\"create\"}[5m]))"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Create Mean Latency",
+                "id": "op-create-mean",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "time",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_op_time{op=\"create\"}[5m])) / sum by (mount) (irate(ext4_ops{op=\"create\"}[5m]))"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Create Errors",
+                "id": "op-create-errors",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "count",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_op_errors{op=\"create\"}[5m]))"
+            }
+          ]
+        },
+        {
+          "name": "Mkdir",
+          "description": "mkdir calls (ext4_mkdir): a new inode and directory block, and an entry in the parent.",
+          "plots": [
+            {
+              "data": [],
+              "opts": {
+                "title": "Mkdir Latency",
+                "id": "op-mkdir-latency",
+                "type": "histogram",
+                "subtype": "percentiles",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "time",
+                  "precision": 2,
+                  "log_scale": true,
+                  "range": {
+                    "min": 0.0,
+                    "max": 100000000000.0
+                  },
+                  "value_label": null
+                }
+              },
+              "promql_query": "ext4_op_latency{op=\"mkdir\"}"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Mkdir Calls",
+                "id": "op-mkdir-calls",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "count",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_ops{op=\"mkdir\"}[5m]))"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Mkdir Mean Latency",
+                "id": "op-mkdir-mean",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "time",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_op_time{op=\"mkdir\"}[5m])) / sum by (mount) (irate(ext4_ops{op=\"mkdir\"}[5m]))"
+            },
+            {
+              "data": [],
+              "opts": {
+                "title": "Mkdir Errors",
+                "id": "op-mkdir-errors",
+                "type": "delta_counter",
+                "format": {
+                  "x_axis_label": null,
+                  "y_axis_label": null,
+                  "unit_system": "count",
+                  "precision": 2,
+                  "log_scale": null,
+                  "value_label": null
+                }
+              },
+              "promql_query": "sum by (mount) (irate(ext4_op_errors{op=\"mkdir\"}[5m]))"
             }
           ]
         }

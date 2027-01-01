@@ -2,12 +2,14 @@
 // Copyright (c) 2026 The Rezolus Authors
 
 // This BPF program times ext4's request-path operations -- fsync, unlink,
-// write and rename -- from the calling thread's point of view: how long each
-// call held the thread, per filesystem and per cgroup. Design:
-// docs/journal/2026-09-28-filesystem-telemetry-gaps.md (C5, C6).
+// write, rename, and the directory operations lookup, create and mkdir --
+// from the calling thread's point of view: how long each call held the
+// thread, per filesystem and per cgroup. Design:
+// docs/journal/2026-09-28-filesystem-telemetry-gaps.md (C5, C6), and for the
+// directory operations docs/journal/2026-12-31-ext4-directory-operations.md.
 //
 // Each operation is a begin/end pair. fsync and unlink have enter/exit
-// tracepoints; write and rename do not, so those are fentry/fexit on the ext4
+// tracepoints; the others do not, so those are fentry/fexit on the ext4
 // functions themselves (module BTF on kernels where ext4 is a module, 5.11+).
 // The start timestamp lives in task local storage, one slot per operation,
 // because a write to an O_SYNC file runs fsync inside it on the same thread
@@ -24,7 +26,9 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 
-#define COUNTER_GROUP_WIDTH 16
+// 22 counters (below), padded to whole cache lines as the reader computes it
+// (counters.rs `CounterMap::with_banks`).
+#define COUNTER_GROUP_WIDTH 24
 #define HISTOGRAM_BUCKETS HISTOGRAM_BUCKETS_POW_3
 // What ext4_file_write_iter returns for an asynchronous direct write
 // (io_uring, libaio): the request is queued, not failed, and its bytes are
@@ -47,15 +51,24 @@ const volatile __u8 cgroup_attribution = 0;
 #define OP_UNLINK 1
 #define OP_WRITE 2
 #define OP_RENAME 3
-#define OP_COUNT 4
+#define OP_LOOKUP 4
+#define OP_CREATE 5
+#define OP_MKDIR 6
+#define OP_COUNT 7
 
 // per-filesystem counters: one bank of COUNTER_GROUP_WIDTH per (CPU, slot).
 // Three runs of OP_COUNT plus one; the order MUST match the `counters` vec in
-// mod.rs.
-#define C_OPS 0         // + op: calls completed
-#define C_TIME 4        // + op: nanoseconds the calls held the thread, summed
-#define C_ERRORS 8      // + op: calls that returned an error
-#define C_WRITE_BYTES 12
+// mod.rs, which builds it from the same op order (stats.rs `OPS`).
+#define C_OPS 0                          // + op: calls completed
+#define C_TIME (C_OPS + OP_COUNT)        // + op: nanoseconds the calls held the thread, summed
+#define C_ERRORS (C_TIME + OP_COUNT)     // + op: calls that returned an error
+#define C_WRITE_BYTES (C_ERRORS + OP_COUNT)
+#define C_COUNT (C_WRITE_BYTES + 1)
+
+_Static_assert(C_COUNT <= COUNTER_GROUP_WIDTH, "counters overflow the bank");
+
+// The largest errno an ERR_PTR encodes (include/linux/err.h).
+#define MAX_ERRNO 4095
 
 // Per-thread start state: one slot per operation, so nested operations on one
 // thread (fsync inside an O_SYNC write) each keep their own start.
@@ -132,6 +145,30 @@ struct {
     __uint(max_entries, HISTOGRAM_BUCKETS * HISTOGRAM_SLICES);
 } rename_latency SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, HISTOGRAM_BUCKETS * HISTOGRAM_SLICES);
+} lookup_latency SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, HISTOGRAM_BUCKETS * HISTOGRAM_SLICES);
+} create_latency SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, HISTOGRAM_BUCKETS * HISTOGRAM_SLICES);
+} mkdir_latency SEC(".maps");
+
 /*
  * per-cgroup counters: calls and nanoseconds held, per operation
  */
@@ -174,6 +211,30 @@ struct {
     __type(key, u32);
     __type(value, u64);
     __uint(max_entries, MAX_CGROUPS * CGROUP_SHARDS);
+} cgroup_ops_lookup SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, MAX_CGROUPS * CGROUP_SHARDS);
+} cgroup_ops_create SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, MAX_CGROUPS * CGROUP_SHARDS);
+} cgroup_ops_mkdir SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, MAX_CGROUPS * CGROUP_SHARDS);
 } cgroup_time_fsync SEC(".maps");
 
 struct {
@@ -199,6 +260,30 @@ struct {
     __type(value, u64);
     __uint(max_entries, MAX_CGROUPS * CGROUP_SHARDS);
 } cgroup_time_rename SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, MAX_CGROUPS * CGROUP_SHARDS);
+} cgroup_time_lookup SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, MAX_CGROUPS * CGROUP_SHARDS);
+} cgroup_time_create SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, MAX_CGROUPS * CGROUP_SHARDS);
+} cgroup_time_mkdir SEC(".maps");
 
 static __always_inline void counter_add(u32 slot, u32 counter, u64 value) {
     array_add(&counters, fs_counter_idx(slot, counter, COUNTER_GROUP_WIDTH), value);
@@ -257,7 +342,13 @@ static __always_inline void cgroup_account(struct task_struct* task, u32 op, u64
         cgroup_zero(&cgroup_time_fsync, cgroup_id);
         cgroup_zero(&cgroup_time_unlink, cgroup_id);
         cgroup_zero(&cgroup_time_write, cgroup_id);
+        cgroup_zero(&cgroup_ops_lookup, cgroup_id);
+        cgroup_zero(&cgroup_ops_create, cgroup_id);
+        cgroup_zero(&cgroup_ops_mkdir, cgroup_id);
         cgroup_zero(&cgroup_time_rename, cgroup_id);
+        cgroup_zero(&cgroup_time_lookup, cgroup_id);
+        cgroup_zero(&cgroup_time_create, cgroup_id);
+        cgroup_zero(&cgroup_time_mkdir, cgroup_id);
     }
 
     switch (op) {
@@ -276,6 +367,18 @@ static __always_inline void cgroup_account(struct task_struct* task, u32 op, u64
     case OP_RENAME:
         cgroup_incr(&cgroup_ops_rename, cgroup_id);
         cgroup_add(&cgroup_time_rename, cgroup_id, lat);
+        break;
+    case OP_LOOKUP:
+        cgroup_incr(&cgroup_ops_lookup, cgroup_id);
+        cgroup_add(&cgroup_time_lookup, cgroup_id, lat);
+        break;
+    case OP_CREATE:
+        cgroup_incr(&cgroup_ops_create, cgroup_id);
+        cgroup_add(&cgroup_time_create, cgroup_id, lat);
+        break;
+    case OP_MKDIR:
+        cgroup_incr(&cgroup_ops_mkdir, cgroup_id);
+        cgroup_add(&cgroup_time_mkdir, cgroup_id, lat);
         break;
     }
 }
@@ -323,6 +426,15 @@ static __always_inline void op_end(u32 op, long ret) {
         break;
     case OP_RENAME:
         histogram_incr(&rename_latency, HISTOGRAM_POWER, lat);
+        break;
+    case OP_LOOKUP:
+        histogram_incr(&lookup_latency, HISTOGRAM_POWER, lat);
+        break;
+    case OP_CREATE:
+        histogram_incr(&create_latency, HISTOGRAM_POWER, lat);
+        break;
+    case OP_MKDIR:
+        histogram_incr(&mkdir_latency, HISTOGRAM_POWER, lat);
         break;
     }
 
@@ -401,6 +513,94 @@ SEC("fexit/ext4_rename2")
 int BPF_PROG(ext4_rename2_fexit, void* ns, struct inode* old_dir, struct dentry* old_dentry,
              struct inode* new_dir, struct dentry* new_dentry, unsigned int flags, int ret) {
     op_end(OP_RENAME, ret);
+    return 0;
+}
+
+// The directory operations: lookup, create and mkdir, fentry/fexit on the
+// functions ext4_dir_inode_operations names (fs/ext4/namei.c). All three are
+// static and reached only through that table -- no direct call in namei.c on
+// any kernel from 5.8 to 7.4 -- so each has an out-of-line body under its own
+// name for the trampoline to attach to. None calls another of the hooked
+// operations on the same thread: the VFS runs ->lookup before ->create or
+// ->mkdir as separate calls, so the per-operation start slots are never
+// stamped twice before they are closed.
+//
+// A pointer return (lookup; mkdir from 6.15) is an error only when it is an
+// ERR_PTR; anything else, NULL included, is success. A kernel pointer read
+// as a signed long is negative, so it is reduced to 0 before op_end tests
+// the sign.
+static __always_inline long ptr_ret(u64 ret) {
+    return ret >= (u64)-MAX_ERRNO ? (long)ret : 0;
+}
+
+// lookup: ext4_lookup(struct inode *dir, struct dentry *, unsigned int flags)
+// -> struct dentry *, the same three arguments on every kernel this sampler
+// can load on. Runs when a name is not in the dentry cache, positive or
+// negative; a name that does not exist is a successful lookup returning NULL.
+
+SEC("fentry/ext4_lookup")
+int BPF_PROG(ext4_lookup_fentry, struct inode* dir, struct dentry* dentry, unsigned int flags) {
+    op_begin(OP_LOOKUP, inode_dev(dir));
+    return 0;
+}
+
+SEC("fexit/ext4_lookup")
+int BPF_PROG(ext4_lookup_fexit, struct inode* dir, struct dentry* dentry, unsigned int flags,
+             u64 ret) {
+    op_end(OP_LOOKUP, ptr_ret(ret));
+    return 0;
+}
+
+// create: ext4_create(ns, dir, dentry, mode, bool excl) -> int from 5.12 (the
+// namespace argument is struct user_namespace * there, struct mnt_idmap *
+// from 6.3, const from 7.4; it is not read), and without `excl` from 7.3. The
+// entry program reads the first two arguments and serves both; the exit
+// program reads the return value after the last argument, so there is one
+// per arity and mod.rs loads the one BTF describes.
+
+SEC("fentry/ext4_create")
+int BPF_PROG(ext4_create_fentry, void* ns, struct inode* dir) {
+    op_begin(OP_CREATE, inode_dev(dir));
+    return 0;
+}
+
+SEC("fexit/ext4_create")
+int BPF_PROG(ext4_create_fexit, void* ns, struct inode* dir, struct dentry* dentry, umode_t mode,
+             bool excl, int ret) {
+    op_end(OP_CREATE, ret);
+    return 0;
+}
+
+SEC("fexit/ext4_create")
+int BPF_PROG(ext4_create_fexit_noexcl, void* ns, struct inode* dir, struct dentry* dentry,
+             umode_t mode, int ret) {
+    op_end(OP_CREATE, ret);
+    return 0;
+}
+
+// mkdir: ext4_mkdir(ns, dir, dentry, mode), four arguments from 5.12 on,
+// returning int through 6.14 and struct dentry * from 6.15 (NULL on success,
+// an ERR_PTR on failure). The ABI leaves the upper half of an int return
+// undefined, so the two are read by different exit programs, chosen in mod.rs
+// from the return type in BTF.
+
+SEC("fentry/ext4_mkdir")
+int BPF_PROG(ext4_mkdir_fentry, void* ns, struct inode* dir) {
+    op_begin(OP_MKDIR, inode_dev(dir));
+    return 0;
+}
+
+SEC("fexit/ext4_mkdir")
+int BPF_PROG(ext4_mkdir_fexit, void* ns, struct inode* dir, struct dentry* dentry, umode_t mode,
+             int ret) {
+    op_end(OP_MKDIR, ret);
+    return 0;
+}
+
+SEC("fexit/ext4_mkdir")
+int BPF_PROG(ext4_mkdir_fexit_dentry, void* ns, struct inode* dir, struct dentry* dentry,
+             umode_t mode, u64 ret) {
+    op_end(OP_MKDIR, ptr_ret(ret));
     return 0;
 }
 

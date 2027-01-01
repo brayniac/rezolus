@@ -64,7 +64,8 @@ pub struct Sampler {
     process_attribution: Option<bool>,
     /// The parts of a sampler, each on by default (`syscall`: `counts`,
     /// `latency`; `blockio`: `requests`, `latency`; `scheduler`: `runqueue`,
-    /// `migrations`; `hw_sensors`: `corsair_axi`). See `Config::part`.
+    /// `migrations`; `hw_sensors`: `corsair_axi`; `ext4_ops`: `lookup`). See
+    /// `Config::part`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     #[serde(default)]
     counts: Option<bool>,
@@ -83,6 +84,9 @@ pub struct Sampler {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     #[serde(default)]
     corsair_axi: Option<bool>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[serde(default)]
+    lookup: Option<bool>,
     /// Which slab caches `memory_slabinfo` publishes `memory_slab_cache_bytes`
     /// for: `"all"` (every cache in `/proc/slabinfo`, the default) or
     /// `"fixed"` (the filesystem metadata and page-cache index caches whose
@@ -154,6 +158,9 @@ impl Sampler {
         if self.corsair_axi.is_some() {
             parts.push("corsair_axi");
         }
+        if self.lookup.is_some() {
+            parts.push("lookup");
+        }
         parts
     }
 
@@ -167,6 +174,7 @@ impl Sampler {
             "runqueue" => self.runqueue,
             "migrations" => self.migrations,
             "corsair_axi" => self.corsair_axi,
+            "lookup" => self.lookup,
             _ => None,
         }
     }

@@ -194,7 +194,33 @@ pub(crate) fn kernel_release() -> Option<(u32, u32)> {
 /// arguments and, for `fexit`, the return value by position, and a program
 /// written for one arity reads the wrong slot on the other without an error.
 pub fn kernel_btf_func_arg_count(name: &str) -> Option<u32> {
+    kernel_btf_func_proto(name).map(|proto| proto.args)
+}
+
+/// Whether kernel function `name` returns a pointer, from its BTF prototype
+/// in vmlinux or a module, or `None` when no BTF describes it.
+///
+/// For an `fexit` program reading a return value whose type changed between
+/// kernel versions without the arity changing: `ext4_mkdir` returned `int`
+/// through 6.14 and `struct dentry *` from 6.15. A pointer return is an
+/// error when it is an `ERR_PTR` (the top 4095 values), an `int` one when it
+/// is negative in its low 32 bits, whose upper half the ABI leaves undefined;
+/// the program has to know which it is reading.
+pub fn kernel_btf_func_returns_pointer(name: &str) -> Option<bool> {
+    kernel_btf_func_proto(name).map(|proto| proto.returns_pointer)
+}
+
+fn kernel_btf_func_proto(name: &str) -> Option<FuncProto> {
     with_kernel_btf(|btf| btf.find(|index| index.funcs.get(name)))?.flatten()
+}
+
+/// What the agent reads from a function's BTF prototype.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FuncProto {
+    /// The number of parameters.
+    args: u32,
+    /// Whether the return type, through typedefs and qualifiers, is a pointer.
+    returns_pointer: bool,
 }
 
 /// Returns true if the running kernel's BTF — vmlinux **or any loaded
@@ -457,9 +483,9 @@ impl<V: Copy> NameMap<V> {
 /// translation units), the entry is the one with the lowest type id, which is
 /// the one `btf__find_by_name_kind` returns.
 struct BtfIndex {
-    /// Function name to parameter count; `None` when the function's type is
-    /// not a well-formed prototype.
-    funcs: NameMap<Option<u32>>,
+    /// Function name to its prototype's shape; `None` when the function's
+    /// type is not a well-formed prototype.
+    funcs: NameMap<Option<FuncProto>>,
     /// Tracepoint name (its `btf_trace_<name>` typedef, prefix removed) to
     /// the number of arguments it passes; `None` when the typedef is not
     /// shaped as a tracepoint's.
@@ -512,7 +538,7 @@ impl BtfIndex {
                 };
 
                 if kind == libbpf_sys::BTF_KIND_FUNC {
-                    funcs.push(name, btf.func_arg_count_of(id));
+                    funcs.push(name, btf.func_proto_of(id));
                 } else if let Some(tracepoint) = name.strip_prefix("btf_trace_") {
                     tracepoints.push(tracepoint, btf.tracepoint_arg_count_of(id));
                 } else if let Some(helper) = name.strip_prefix("btf_") {
@@ -585,11 +611,11 @@ impl RawBtf {
         u32::try_from(id).ok()
     }
 
-    /// [`func_arg_count_of`](Self::func_arg_count_of) for the function named
-    /// `name`, found by libbpf.
+    /// [`func_proto_of`](Self::func_proto_of) for the function named `name`,
+    /// found by libbpf.
     #[cfg(test)]
-    fn func_arg_count(&self, name: &str) -> Option<u32> {
-        self.func_arg_count_of(self.find(name, libbpf_sys::BTF_KIND_FUNC)?)
+    fn func_proto(&self, name: &str) -> Option<FuncProto> {
+        self.func_proto_of(self.find(name, libbpf_sys::BTF_KIND_FUNC)?)
     }
 
     /// [`tracepoint_arg_count_of`](Self::tracepoint_arg_count_of) for the
@@ -673,13 +699,14 @@ impl RawBtf {
         values
     }
 
-    /// The number of parameters of the function with type id `id`, from its
-    /// BTF: a `FUNC` refers to a `FUNC_PROTO` whose vlen is the parameter
-    /// count. `None` if `id` is not a `FUNC` with such a prototype.
-    fn func_arg_count_of(&self, id: u32) -> Option<u32> {
+    /// The prototype of the function with type id `id`, from its BTF: a
+    /// `FUNC` refers to a `FUNC_PROTO` whose vlen is the parameter count and
+    /// whose `type` is the return type (0 for `void`). `None` if `id` is not
+    /// a `FUNC` with such a prototype.
+    fn func_proto_of(&self, id: u32) -> Option<FuncProto> {
         // SAFETY: `self.0` is a live BTF object, `btf__type_by_id` returns null
-        // for an id it does not have, and the returned pointer is read before
-        // the object is freed.
+        // for an id it does not have, and the returned pointers are read
+        // before the object is freed.
         unsafe {
             let func = libbpf_sys::btf__type_by_id(self.0.as_ptr(), id);
             if func.is_null() || btf_kind(&*func) != libbpf_sys::BTF_KIND_FUNC {
@@ -690,7 +717,37 @@ impl RawBtf {
             if proto.is_null() || btf_kind(&*proto) != libbpf_sys::BTF_KIND_FUNC_PROTO {
                 return None;
             }
-            Some((*proto).info & 0xffff)
+            let args = (*proto).info & 0xffff;
+
+            // Through typedefs and qualifiers to the type itself. Bounded,
+            // since a malformed object could chain them in a loop.
+            let mut ret = (*proto).__bindgen_anon_1.type_;
+            let mut returns_pointer = false;
+            for _ in 0..32 {
+                if ret == 0 {
+                    break;
+                }
+                let ty = libbpf_sys::btf__type_by_id(self.0.as_ptr(), ret);
+                if ty.is_null() {
+                    break;
+                }
+                match btf_kind(&*ty) {
+                    libbpf_sys::BTF_KIND_TYPEDEF
+                    | libbpf_sys::BTF_KIND_CONST
+                    | libbpf_sys::BTF_KIND_VOLATILE
+                    | libbpf_sys::BTF_KIND_RESTRICT
+                    | libbpf_sys::BTF_KIND_TYPE_TAG => ret = (*ty).__bindgen_anon_1.type_,
+                    kind => {
+                        returns_pointer = kind == libbpf_sys::BTF_KIND_PTR;
+                        break;
+                    }
+                }
+            }
+
+            Some(FuncProto {
+                args,
+                returns_pointer,
+            })
         }
     }
 
@@ -740,7 +797,7 @@ impl Drop for RawBtf {
 
 #[cfg(test)]
 mod btf_tests {
-    use super::{btf_kind, module_btf_paths, BtfIndex, KernelBtf, NameMap, RawBtf};
+    use super::{btf_kind, module_btf_paths, BtfIndex, FuncProto, KernelBtf, NameMap, RawBtf};
     use std::collections::HashMap;
     use std::path::Path;
 
@@ -933,7 +990,13 @@ mod btf_tests {
     fn index(funcs: &[(&str, u32)]) -> BtfIndex {
         let mut map = NameMap::new();
         for (name, n) in funcs {
-            map.push(name, Some(*n));
+            map.push(
+                name,
+                Some(FuncProto {
+                    args: *n,
+                    returns_pointer: false,
+                }),
+            );
         }
         BtfIndex {
             funcs: map.finish(),
@@ -954,7 +1017,11 @@ mod btf_tests {
                 ("b".into(), Some(index(&[("in_both", 5), ("in_b", 6)]))),
             ],
         };
-        let arg_count = |name: &str| btf.find(|i| i.funcs.get(name)).flatten();
+        let arg_count = |name: &str| {
+            btf.find(|i| i.funcs.get(name))
+                .flatten()
+                .map(|proto| proto.args)
+        };
 
         assert_eq!(arg_count("shared"), Some(2));
         assert_eq!(arg_count("in_both"), Some(3));
@@ -985,7 +1052,23 @@ mod btf_tests {
         // vfs_fsync_range(struct file *, loff_t, loff_t, int) on every kernel
         // since 2.6; the count is the FUNC_PROTO's vlen, not vlen - 1 as for a
         // tracepoint's typedef (no leading context pointer).
-        assert_eq!(index.funcs.get("vfs_fsync_range"), Some(Some(4)));
+        assert_eq!(
+            index.funcs.get("vfs_fsync_range"),
+            Some(Some(FuncProto {
+                args: 4,
+                returns_pointer: false
+            }))
+        );
+        // d_splice_alias(struct inode *, struct dentry *) has returned a
+        // dentry pointer on every kernel since 2.6.
+        assert_eq!(
+            index
+                .funcs
+                .get("d_splice_alias")
+                .flatten()
+                .map(|p| p.returns_pointer),
+            Some(true)
+        );
         assert!(!index.funcs.contains("no_such_function"));
         // BPF_CALL_2(bpf_map_lookup_elem, ...) has been in every kernel with BPF.
         assert!(index.helpers.contains("bpf_map_lookup_elem"));
@@ -1077,68 +1160,66 @@ mod btf_tests {
 
         // `earlier`: the module indexes `find` searches before this object's,
         // with their BTF.
-        let check = |raw: &RawBtf,
-                     index: &BtfIndex,
-                     step: u32,
-                     earlier: &[(&BtfIndex, &RawBtf)]| {
-            for (id, kind, name) in own_types(raw) {
-                if kind == libbpf_sys::BTF_KIND_FUNC {
-                    assert!(index.funcs.contains(&name), "function {name} not indexed");
-                    if id % step == 0 {
-                        let found = btf.find(|i| i.funcs.get(&name)).flatten();
-                        let first = (!btf.vmlinux.funcs.contains(&name))
-                            .then(|| earlier.iter().find(|(i, _)| i.funcs.contains(&name)))
-                            .flatten();
-                        if let Some((_, first_raw)) = first {
-                            shadowed.set(shadowed.get() + 1);
-                            assert_eq!(
-                                index.funcs.get(&name).flatten(),
-                                raw.func_arg_count(&name),
-                                "function {name}, own entry"
-                            );
-                            assert_eq!(found, first_raw.func_arg_count(&name), "function {name}");
-                        } else {
-                            assert_eq!(found, raw.func_arg_count(&name), "function {name}");
+        let check =
+            |raw: &RawBtf, index: &BtfIndex, step: u32, earlier: &[(&BtfIndex, &RawBtf)]| {
+                for (id, kind, name) in own_types(raw) {
+                    if kind == libbpf_sys::BTF_KIND_FUNC {
+                        assert!(index.funcs.contains(&name), "function {name} not indexed");
+                        if id % step == 0 {
+                            let found = btf.find(|i| i.funcs.get(&name)).flatten();
+                            let first = (!btf.vmlinux.funcs.contains(&name))
+                                .then(|| earlier.iter().find(|(i, _)| i.funcs.contains(&name)))
+                                .flatten();
+                            if let Some((_, first_raw)) = first {
+                                shadowed.set(shadowed.get() + 1);
+                                assert_eq!(
+                                    index.funcs.get(&name).flatten(),
+                                    raw.func_proto(&name),
+                                    "function {name}, own entry"
+                                );
+                                assert_eq!(found, first_raw.func_proto(&name), "function {name}");
+                            } else {
+                                assert_eq!(found, raw.func_proto(&name), "function {name}");
+                            }
                         }
-                    }
-                } else {
-                    let tracepoint = &name["btf_trace_".len()..];
-                    assert!(
-                        index.tracepoints.contains(tracepoint),
-                        "tracepoint {tracepoint} not indexed"
-                    );
-                    if id % step == 0 {
-                        let found = btf.find(|i| i.tracepoints.get(tracepoint)).flatten();
-                        let first = (!btf.vmlinux.tracepoints.contains(tracepoint))
-                            .then(|| {
-                                earlier
-                                    .iter()
-                                    .find(|(i, _)| i.tracepoints.contains(tracepoint))
-                            })
-                            .flatten();
-                        if let Some((_, first_raw)) = first {
-                            shadowed.set(shadowed.get() + 1);
-                            assert_eq!(
-                                index.tracepoints.get(tracepoint).flatten(),
-                                raw.tracepoint_arg_count(tracepoint),
-                                "tracepoint {tracepoint}, own entry"
-                            );
-                            assert_eq!(
-                                found,
-                                first_raw.tracepoint_arg_count(tracepoint),
-                                "tracepoint {tracepoint}"
-                            );
-                        } else {
-                            assert_eq!(
-                                found,
-                                raw.tracepoint_arg_count(tracepoint),
-                                "tracepoint {tracepoint}"
-                            );
+                    } else {
+                        let tracepoint = &name["btf_trace_".len()..];
+                        assert!(
+                            index.tracepoints.contains(tracepoint),
+                            "tracepoint {tracepoint} not indexed"
+                        );
+                        if id % step == 0 {
+                            let found = btf.find(|i| i.tracepoints.get(tracepoint)).flatten();
+                            let first = (!btf.vmlinux.tracepoints.contains(tracepoint))
+                                .then(|| {
+                                    earlier
+                                        .iter()
+                                        .find(|(i, _)| i.tracepoints.contains(tracepoint))
+                                })
+                                .flatten();
+                            if let Some((_, first_raw)) = first {
+                                shadowed.set(shadowed.get() + 1);
+                                assert_eq!(
+                                    index.tracepoints.get(tracepoint).flatten(),
+                                    raw.tracepoint_arg_count(tracepoint),
+                                    "tracepoint {tracepoint}, own entry"
+                                );
+                                assert_eq!(
+                                    found,
+                                    first_raw.tracepoint_arg_count(tracepoint),
+                                    "tracepoint {tracepoint}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    found,
+                                    raw.tracepoint_arg_count(tracepoint),
+                                    "tracepoint {tracepoint}"
+                                );
+                            }
                         }
                     }
                 }
-            }
-        };
+            };
 
         check(&vmlinux, &btf.vmlinux, 97, &[]);
         for path in module_btf_paths(Path::new("/sys/kernel/btf")) {
@@ -1170,13 +1251,13 @@ mod btf_tests {
         // Function names vmlinux defines more than once with different
         // arities (static functions in different translation units), where
         // the index must keep the one libbpf finds: the lowest id.
-        let mut first: HashMap<String, Option<u32>> = HashMap::new();
+        let mut first: HashMap<String, Option<FuncProto>> = HashMap::new();
         let mut ambiguous = Vec::new();
         for (id, kind, name) in own_types(&vmlinux) {
             if kind != libbpf_sys::BTF_KIND_FUNC {
                 continue;
             }
-            let n = vmlinux.func_arg_count_of(id);
+            let n = vmlinux.func_proto_of(id);
             match first.get(&name) {
                 Some(m) if *m != n => ambiguous.push(name),
                 Some(_) => {}
@@ -1189,7 +1270,7 @@ mod btf_tests {
         for name in &ambiguous {
             assert_eq!(
                 btf.vmlinux.funcs.get(name).flatten(),
-                vmlinux.func_arg_count(name),
+                vmlinux.func_proto(name),
                 "function {name}"
             );
         }

@@ -285,8 +285,9 @@ enabled = true
 # interval = "60s"
 
 # BPF sampler on ext4's block allocator, inode allocation, writeback results,
-# discard, and the synchronous inode-table and bitmap reads that land on a
-# request's own thread. Counters per filesystem. See docs/metrics.md#ext4_alloc.
+# discard, the synchronous inode-table and bitmap reads that land on a
+# request's own thread, and directory index (htree) leaf and index block
+# splits. Counters per filesystem. See docs/metrics.md#ext4_alloc.
 [samplers.ext4_alloc]
 
 # BPF sampler on the ext4 journal (jbd2) and ext4 tracepoints: every phase of
@@ -296,16 +297,18 @@ enabled = true
 # See docs/metrics.md#ext4_journal.
 [samplers.ext4_journal]
 
-# BPF sampler on ext4's request-path operations: fsync, unlink, write and
-# rename latency, per-filesystem counts and time, and the time each cgroup's
-# threads spend held inside them. Two probes per call on the request path, so
-# it costs about 2.3 us of CPU per write-plus-fsync pair and is opt-in: it
-# stays off unless this section says enabled = true, whatever [defaults] says.
+# BPF sampler on ext4's request-path operations: fsync, unlink, write, rename,
+# lookup, create and mkdir latency, per-filesystem counts and time, and the
+# time each cgroup's threads spend held inside them. Two probes per call on
+# the request path, so it costs about 2.3 us of CPU per write-plus-fsync pair
+# and is opt-in: it stays off unless this section says enabled = true,
+# whatever [defaults] says.
 # Needs kernels 5.12+ (task local storage for tracing programs; module BTF
 # when ext4 is a module). See docs/metrics.md#ext4_ops.
 [samplers.ext4_ops]
 enabled = false
 # cgroup_attribution = true   # per-cgroup series; half the end hook's cost
+# lookup = false              # skip lookup, which runs on every dentry-cache miss
 
 # Filesystem space, inode usage and read-only state; see docs/metrics.md#filesystem.
 # Rescans mounts at `interval` (default 60s); later sweeps run off the scrape cycle.

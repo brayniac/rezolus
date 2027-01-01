@@ -15,7 +15,7 @@ static LATENCY_HISTOGRAM_MAX: u8 = 64;
 // identity stable across platforms, while `mod.rs`'s BPF sampler code is
 // Linux-only.
 //
-// Three groups (principle 18): the four latency histograms are one family
+// Three groups (principle 18): the seven latency histograms are one family
 // distinguished by `op` and share a group; every per-filesystem counter lives
 // in one `counters` map read in one sweep; the per-cgroup counters are
 // summed over their copies by `CgroupCounters`, as `cgroup_syscall`'s are.
@@ -117,6 +117,30 @@ pub static EXT4_OP_LATENCY_WRITE: RwLockCounterHistogram =
 pub static EXT4_OP_LATENCY_RENAME: RwLockCounterHistogram =
     RwLockCounterHistogram::new(HISTOGRAM_GROUPING_POWER, LATENCY_HISTOGRAM_MAX);
 
+#[metric(
+    name = "ext4_op_latency",
+    description = "Distribution of the time a lookup of a name not in the dentry cache held the calling thread inside ext4 (ext4_lookup, positive or negative), in nanoseconds",
+    metadata = { unit = "nanoseconds", op = "lookup", acq_group = "ext4_ops_latencies" }
+)]
+pub static EXT4_OP_LATENCY_LOOKUP: RwLockCounterHistogram =
+    RwLockCounterHistogram::new(HISTOGRAM_GROUPING_POWER, LATENCY_HISTOGRAM_MAX);
+
+#[metric(
+    name = "ext4_op_latency",
+    description = "Distribution of the time a create of a regular file held the calling thread inside ext4 (ext4_create: open with O_CREAT of a new name, or mknod of a regular file), in nanoseconds",
+    metadata = { unit = "nanoseconds", op = "create", acq_group = "ext4_ops_latencies" }
+)]
+pub static EXT4_OP_LATENCY_CREATE: RwLockCounterHistogram =
+    RwLockCounterHistogram::new(HISTOGRAM_GROUPING_POWER, LATENCY_HISTOGRAM_MAX);
+
+#[metric(
+    name = "ext4_op_latency",
+    description = "Distribution of the time a mkdir held the calling thread inside ext4 (ext4_mkdir), in nanoseconds",
+    metadata = { unit = "nanoseconds", op = "mkdir", acq_group = "ext4_ops_latencies" }
+)]
+pub static EXT4_OP_LATENCY_MKDIR: RwLockCounterHistogram =
+    RwLockCounterHistogram::new(HISTOGRAM_GROUPING_POWER, LATENCY_HISTOGRAM_MAX);
+
 /*
  * per filesystem: one `CounterGroup` per metric, one entry per filesystem slot
  * (`bpf/filesystems.rs`): slot 0 is `mount="other"`, the rest carry the
@@ -153,6 +177,27 @@ pub static EXT4_OPS_WRITE: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
 pub static EXT4_OPS_RENAME: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
 
 #[metric(
+    name = "ext4_ops",
+    description = "lookups of names not in the dentry cache that completed in ext4 (ext4_lookup); a name that does not exist is a successful lookup",
+    metadata = { unit = "operations", op = "lookup", acq_group = "ext4_ops_counters" }
+)]
+pub static EXT4_OPS_LOOKUP: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
+    name = "ext4_ops",
+    description = "regular-file creates that completed in ext4 (ext4_create: open with O_CREAT of a new name, or mknod of a regular file; not O_TMPFILE, other mknod, symlink or link)",
+    metadata = { unit = "operations", op = "create", acq_group = "ext4_ops_counters" }
+)]
+pub static EXT4_OPS_CREATE: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
+    name = "ext4_ops",
+    description = "mkdir calls that completed in ext4 (ext4_mkdir)",
+    metadata = { unit = "operations", op = "mkdir", acq_group = "ext4_ops_counters" }
+)]
+pub static EXT4_OPS_MKDIR: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
     name = "ext4_op_time",
     description = "Nanoseconds calling threads spent inside ext4's fsync, summed; divided by ext4_ops it is the mean fsync latency per filesystem",
     metadata = { unit = "nanoseconds", op = "fsync", acq_group = "ext4_ops_counters" }
@@ -181,6 +226,27 @@ pub static EXT4_OP_TIME_WRITE: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS)
 pub static EXT4_OP_TIME_RENAME: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
 
 #[metric(
+    name = "ext4_op_time",
+    description = "Nanoseconds calling threads spent inside ext4's lookup, summed: the directory search, and reading the inode when the name exists",
+    metadata = { unit = "nanoseconds", op = "lookup", acq_group = "ext4_ops_counters" }
+)]
+pub static EXT4_OP_TIME_LOOKUP: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
+    name = "ext4_op_time",
+    description = "Nanoseconds calling threads spent inside ext4's create, summed",
+    metadata = { unit = "nanoseconds", op = "create", acq_group = "ext4_ops_counters" }
+)]
+pub static EXT4_OP_TIME_CREATE: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
+    name = "ext4_op_time",
+    description = "Nanoseconds calling threads spent inside ext4's mkdir, summed",
+    metadata = { unit = "nanoseconds", op = "mkdir", acq_group = "ext4_ops_counters" }
+)]
+pub static EXT4_OP_TIME_MKDIR: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
     name = "ext4_op_errors",
     description = "fsync and fdatasync calls ext4 completed with an error",
     metadata = { unit = "operations", op = "fsync", acq_group = "ext4_ops_counters" }
@@ -207,6 +273,27 @@ pub static EXT4_OP_ERRORS_WRITE: CounterGroup = CounterGroup::new(MAX_FILESYSTEM
     metadata = { unit = "operations", op = "rename", acq_group = "ext4_ops_counters" }
 )]
 pub static EXT4_OP_ERRORS_RENAME: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
+    name = "ext4_op_errors",
+    description = "lookups ext4 completed with an error (ENAMETOOLONG, a corrupt or unreadable directory block or inode); a name that does not exist is not an error",
+    metadata = { unit = "operations", op = "lookup", acq_group = "ext4_ops_counters" }
+)]
+pub static EXT4_OP_ERRORS_LOOKUP: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
+    name = "ext4_op_errors",
+    description = "creates ext4 completed with an error",
+    metadata = { unit = "operations", op = "create", acq_group = "ext4_ops_counters" }
+)]
+pub static EXT4_OP_ERRORS_CREATE: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
+
+#[metric(
+    name = "ext4_op_errors",
+    description = "mkdir calls ext4 completed with an error",
+    metadata = { unit = "operations", op = "mkdir", acq_group = "ext4_ops_counters" }
+)]
+pub static EXT4_OP_ERRORS_MKDIR: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);
 
 #[metric(
     name = "ext4_write_bytes",
@@ -248,6 +335,27 @@ pub static CGROUP_EXT4_OPS_WRITE: CounterGroup = CounterGroup::new(MAX_CGROUPS);
 pub static CGROUP_EXT4_OPS_RENAME: CounterGroup = CounterGroup::new(MAX_CGROUPS);
 
 #[metric(
+    name = "cgroup_ext4_ops",
+    description = "lookups of names not in the dentry cache that completed in ext4, by the calling thread's cgroup",
+    metadata = { unit = "operations", op = "lookup", acq_group = "ext4_ops_cgroup" }
+)]
+pub static CGROUP_EXT4_OPS_LOOKUP: CounterGroup = CounterGroup::new(MAX_CGROUPS);
+
+#[metric(
+    name = "cgroup_ext4_ops",
+    description = "regular-file creates that completed in ext4, by the calling thread's cgroup",
+    metadata = { unit = "operations", op = "create", acq_group = "ext4_ops_cgroup" }
+)]
+pub static CGROUP_EXT4_OPS_CREATE: CounterGroup = CounterGroup::new(MAX_CGROUPS);
+
+#[metric(
+    name = "cgroup_ext4_ops",
+    description = "mkdir calls that completed in ext4, by the calling thread's cgroup",
+    metadata = { unit = "operations", op = "mkdir", acq_group = "ext4_ops_cgroup" }
+)]
+pub static CGROUP_EXT4_OPS_MKDIR: CounterGroup = CounterGroup::new(MAX_CGROUPS);
+
+#[metric(
     name = "cgroup_ext4_op_time",
     description = "Nanoseconds a cgroup's threads spent inside ext4's fsync, summed: time request threads were held by durability",
     metadata = { unit = "nanoseconds", op = "fsync", acq_group = "ext4_ops_cgroup" }
@@ -274,3 +382,24 @@ pub static CGROUP_EXT4_OP_TIME_WRITE: CounterGroup = CounterGroup::new(MAX_CGROU
     metadata = { unit = "nanoseconds", op = "rename", acq_group = "ext4_ops_cgroup" }
 )]
 pub static CGROUP_EXT4_OP_TIME_RENAME: CounterGroup = CounterGroup::new(MAX_CGROUPS);
+
+#[metric(
+    name = "cgroup_ext4_op_time",
+    description = "Nanoseconds a cgroup's threads spent inside ext4's lookup, summed",
+    metadata = { unit = "nanoseconds", op = "lookup", acq_group = "ext4_ops_cgroup" }
+)]
+pub static CGROUP_EXT4_OP_TIME_LOOKUP: CounterGroup = CounterGroup::new(MAX_CGROUPS);
+
+#[metric(
+    name = "cgroup_ext4_op_time",
+    description = "Nanoseconds a cgroup's threads spent inside ext4's create, summed",
+    metadata = { unit = "nanoseconds", op = "create", acq_group = "ext4_ops_cgroup" }
+)]
+pub static CGROUP_EXT4_OP_TIME_CREATE: CounterGroup = CounterGroup::new(MAX_CGROUPS);
+
+#[metric(
+    name = "cgroup_ext4_op_time",
+    description = "Nanoseconds a cgroup's threads spent inside ext4's mkdir, summed",
+    metadata = { unit = "nanoseconds", op = "mkdir", acq_group = "ext4_ops_cgroup" }
+)]
+pub static CGROUP_EXT4_OP_TIME_MKDIR: CounterGroup = CounterGroup::new(MAX_CGROUPS);
