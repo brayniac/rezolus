@@ -121,40 +121,43 @@ impl Filesystem {
 
 /// Which filesystem holds which slot, as of one scan. Index is the slot;
 /// slot 0 is never assigned (it is "other").
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Assignment {
-    /// Bumped on every change. A reader that applied generation N has
-    /// nothing to do while it stays N.
-    pub generation: u64,
-    pub slots: Vec<Option<Filesystem>>,
-}
+pub type Assignment = super::slots::Assignment<Filesystem>;
 
 impl Default for Assignment {
     fn default() -> Self {
-        Self {
-            generation: 0,
-            slots: vec![None; MAX_FILESYSTEMS],
-        }
+        Self::empty(MAX_FILESYSTEMS)
     }
 }
 
-impl Assignment {
-    /// The slots a reader publishes: 0 and every occupied one.
-    pub fn members(&self) -> Vec<usize> {
-        std::iter::once(0)
-            .chain(
-                self.slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(slot, held)| held.as_ref().map(|_| slot)),
-            )
-            .collect()
+impl super::slots::SlotItem for Filesystem {
+    fn dev(&self) -> u32 {
+        self.dev
     }
 
-    /// The member bound a reader declares: one past the highest occupied
-    /// slot, at least 1 for slot 0. Vacant slots under it read absent.
-    pub fn bound(&self) -> usize {
-        self.members().last().map_or(1, |slot| slot + 1)
+    fn labels(&self) -> BTreeMap<String, String> {
+        Filesystem::labels(self)
+    }
+
+    fn describe(&self) -> String {
+        format!("{} ({})", self.mount, self.devnum)
+    }
+}
+
+/// The filesystem table, as a source of slots for `SlotCounters`.
+pub struct Filesystems;
+
+impl super::slots::SlotTable for Filesystems {
+    type Item = Filesystem;
+    const SLOTS: usize = MAX_FILESYSTEMS;
+    const OTHER: (&'static str, &'static str) = ("mount", OTHER);
+    const NAME: &'static str = "filesystem slots";
+
+    fn current() -> Arc<Assignment> {
+        current()
+    }
+
+    fn request_rescan() {
+        request_rescan()
     }
 }
 

@@ -1,5 +1,6 @@
 use super::*;
-use crate::agent::{CGROUP_SHARDS, MAX_CGROUPS, MAX_CPUS, MAX_FILESYSTEMS};
+use super::slots::{slot_changes, Assignment, SlotChange, SlotItem, SlotTable};
+use crate::agent::{CGROUP_SHARDS, MAX_CGROUPS, MAX_CPUS};
 
 use libbpf_rs::{Map, MapCore, MapFlags};
 use memmap2::{MmapMut, MmapOptions};
@@ -458,29 +459,38 @@ impl<'a> CgroupCounters<'a> {
     }
 }
 
-/// The index of counter `idx` in CPU `cpu`'s bank for filesystem `slot`, in a
-/// map laid out as `MAX_CPUS × MAX_FILESYSTEMS` banks of `bank_width`: every
-/// CPU owns a contiguous run of one bank per slot, so two CPUs never share a
-/// cacheline whatever slot they hit, and the BPF side computes the same
-/// index as `(cpu * MAX_FILESYSTEMS + slot) * COUNTER_GROUP_WIDTH + counter`
-/// (`bpf/filesystem.h`).
-pub(crate) fn filesystem_index(cpu: usize, slot: usize, idx: usize, bank_width: usize) -> usize {
-    (cpu * MAX_FILESYSTEMS + slot) * bank_width + idx
+/// The index of counter `idx` in CPU `cpu`'s bank for `slot`, in a map laid
+/// out as possible CPUs × `slots` banks of `bank_width`: every CPU owns a
+/// contiguous run of one bank per slot, so two CPUs never share a cacheline
+/// whatever slot they hit, and the BPF side computes the same index as
+/// `(cpu * SLOTS + slot) * WIDTH + counter` (`fs_counter_idx` in
+/// `bpf/filesystem.h`, `bdev_counter_idx` in `bpf/block_device.h`).
+pub(crate) fn slot_index(
+    cpu: usize,
+    slot: usize,
+    idx: usize,
+    bank_width: usize,
+    slots: usize,
+) -> usize {
+    (cpu * slots + slot) * bank_width + idx
 }
 
-/// Per-filesystem totals from per-CPU banks: `Counters`' layout with a slot
+/// Per-device totals from per-CPU banks: `Counters`' layout with a slot
 /// dimension. The BPF program indexes by `(cpu, slot)` where the slot comes
-/// from a `dev_t` lookup map this reader keeps in step with the mount table
-/// (see `bpf/filesystems.rs`); the refresh sums each slot over the CPUs and
-/// publishes it as one `CounterGroup` entry, labeled with the mount.
+/// from a `dev_t` lookup map this reader keeps in step with a device table
+/// (`T`: the mount table, `bpf/filesystems.rs`, or `/sys/block`,
+/// `bpf/block_devices.rs`); the refresh sums each slot over the CPUs and
+/// publishes it as one `CounterGroup` entry, labeled with the device.
 ///
 /// Padding per (CPU, slot) rather than one shared counter per slot is
-/// principle 7's call: a filesystem is written from every CPU (fsync,
-/// allocation), so it is `Counters`' writer pattern, not `PackedCounters`'
-/// one-writer-per-slot. The map costs `MAX_CPUS × MAX_FILESYSTEMS × bank`
-/// bytes, allocated eagerly by the kernel: 8 MiB for `ext4_journal`'s 16-wide
-/// bank, 12 MiB for `ext4_alloc`'s 24-wide one. The refresh reads only
-/// possible CPUs × occupied slots.
+/// principle 7's call: a filesystem or a disk is written from every CPU
+/// (fsync, allocation, completions on per-CPU queues), so it is `Counters`'
+/// writer pattern, not `PackedCounters`' one-writer-per-slot. The map costs
+/// possible CPUs × `T::SLOTS` × bank bytes, allocated eagerly by the kernel
+/// (the builder sizes it to the possible CPUs before load): 64 KiB per
+/// possible CPU for `ext4_journal`'s 16-wide bank, 24 KiB per possible CPU for
+/// `blockio`'s three maps. The refresh reads only possible CPUs × occupied
+/// slots.
 ///
 /// # Windowing
 ///
@@ -488,162 +498,234 @@ pub(crate) fn filesystem_index(cpu: usize, slot: usize, idx: usize, bank_width: 
 /// whole sweep, members are set plain, `finish()` last. The population is a
 /// bound, one past the highest occupied slot, revised whenever the assignment
 /// changes; a vacant slot under it reads absent.
-pub struct FilesystemCounters<'a> {
-    counter_map: CounterMap<'a>,
+pub struct SlotCounters<'a, T: SlotTable> {
     lookup: &'a Map<'a>,
+    maps: Vec<SlotMap<'a>>,
+    applied: Arc<Assignment<T::Item>>,
+}
+
+/// One counter map of a [`SlotCounters`], with its metrics, group and
+/// identity.
+struct SlotMap<'a> {
+    counter_map: CounterMap<'a>,
     counters: Vec<&'static CounterGroup>,
     group: &'static AcquisitionGroup,
     identity: &'static SlotIdentity,
-    applied: Arc<super::filesystems::Assignment>,
     /// Slot 0's sums at the last refresh. Movement means an unknown device is
-    /// producing events, and asks for a mount-table rescan.
+    /// producing events, and asks for a rescan.
     other: Vec<u64>,
 }
 
-impl<'a> FilesystemCounters<'a> {
-    pub fn new(
-        map: &'a Map,
-        lookup: &'a Map,
-        counters: Vec<&'static CounterGroup>,
-        group: &'static AcquisitionGroup,
-        identity: &'static SlotIdentity,
-    ) -> Self {
-        let counter_map = CounterMap::with_banks(map, counters.len(), MAX_CPUS * MAX_FILESYSTEMS)
-            .expect("failed to initialize");
-        let other = vec![0; counters.len()];
+/// One counter map registered against a lookup map: the map, its metrics in
+/// the map's counter order, the group that brackets its read and the
+/// identity that labels its slots.
+pub type SlotMember<'a> = (
+    &'a Map<'a>,
+    Vec<&'static CounterGroup>,
+    &'static AcquisitionGroup,
+    &'static SlotIdentity,
+);
+
+/// Per-filesystem counters (`bpf/filesystem.h`).
+pub type FilesystemCounters<'a> = SlotCounters<'a, super::filesystems::Filesystems>;
+
+/// Per-block-device counters (`bpf/block_device.h`).
+pub type BlockDeviceCounters<'a> = SlotCounters<'a, super::block_devices::BlockDevices>;
+
+impl<'a, T: SlotTable> SlotCounters<'a, T> {
+    /// A reader for every counter map the program indexes through `lookup`.
+    /// The lookup map is written by this reader alone, so a slot's banks in
+    /// every map are zeroed before the slot's new device is mapped to it.
+    pub fn new(lookup: &'a Map, members: Vec<SlotMember<'a>>) -> Self {
+        let maps = members
+            .into_iter()
+            .map(|(map, counters, group, identity)| {
+                for counter in &counters {
+                    assert_eq!(
+                        counter.entries(),
+                        T::SLOTS,
+                        "a per-device CounterGroup has one entry per slot"
+                    );
+                }
+                let counter_map =
+                    CounterMap::with_banks(map, counters.len(), possible_cpus() * T::SLOTS)
+                        .expect("failed to initialize");
+                let other = vec![0; counters.len()];
+
+                // Slot 0 exists from the start, whatever the table says. The
+                // population is declared as a BOUND, not a member set: the
+                // set is write-once (`AcquisitionGroup::set_member_set`) and
+                // this population changes with every mount, unmount, attach
+                // and removal. Principle 18 allows a changing population to
+                // revise its bound each read, as the `filesystem` sampler
+                // does. A vacant slot under the bound reads absent, not 0:
+                // these groups are owned (not mmap-attached) and `apply`
+                // writes the never-written sentinel when a slot empties.
+                group.set_member_bound(1);
+                let (key, value) = T::OTHER;
+                identity.assign(
+                    0,
+                    [(key.to_string(), value.to_string())]
+                        .into_iter()
+                        .collect(),
+                );
+
+                SlotMap {
+                    counter_map,
+                    counters,
+                    group,
+                    identity,
+                    other,
+                }
+            })
+            .collect();
 
         let mut this = Self {
-            counter_map,
             lookup,
-            counters,
-            group,
-            identity,
-            applied: Arc::new(super::filesystems::Assignment::default()),
-            other,
+            maps,
+            applied: Arc::new(Assignment::empty(T::SLOTS)),
         };
-
-        // Slot 0 exists from the start, whatever the mount table says. The
-        // population is declared as a BOUND, not a member set: the set is
-        // write-once (`AcquisitionGroup::set_member_set`) and this population
-        // changes with every mount and unmount. Principle 18 allows a changing
-        // population to revise its bound each read, as the `filesystem`
-        // sampler does. A vacant slot under the bound reads absent, not 0:
-        // these groups are owned (not mmap-attached) and `apply` writes the
-        // never-written sentinel when a slot empties.
-        this.group.set_member_bound(1);
-        this.identity.assign(
-            0,
-            [("mount".to_string(), super::filesystems::OTHER.to_string())]
-                .into_iter()
-                .collect(),
-        );
-        this.apply(super::filesystems::current());
+        this.apply(T::current());
         this
     }
 
-    /// Bring the lookup map, the identities and the member bound in line with
-    /// `assignment`. A slot changing hands is zeroed while no device maps to
-    /// it, so the next occupant starts from zero.
-    fn apply(&mut self, assignment: Arc<super::filesystems::Assignment>) {
+    /// Bring the lookup map, the identities and the member bounds in line
+    /// with `assignment`. A slot changing hands is zeroed in every map while
+    /// no device maps to it, so the next occupant starts from zero.
+    fn apply(&mut self, assignment: Arc<Assignment<T::Item>>) {
         if assignment.generation == self.applied.generation {
             return;
         }
-        for slot in 1..MAX_FILESYSTEMS {
-            let before = self.applied.slots.get(slot).cloned().flatten();
-            let after = assignment.slots.get(slot).cloned().flatten();
-            if before == after {
-                continue;
-            }
-            let same_device = matches!((&before, &after), (Some(b), Some(a)) if b.dev == a.dev);
-            if let Some(old) = &before {
-                if !same_device {
-                    if let Err(e) = self.lookup.delete(&old.dev.to_ne_bytes()) {
-                        debug!("filesystem slots: delete {} from lookup: {e}", old.devnum);
+        for change in slot_changes(&self.applied, &assignment) {
+            match change {
+                SlotChange::Vacate { slot, dev } => {
+                    if let Err(e) = self.lookup.delete(&dev.to_ne_bytes()) {
+                        debug!("{}: delete dev {dev:#x} from lookup: {e}", T::NAME);
                     }
-                    self.identity.release(slot);
-                    self.zero(slot);
-                    for counter in &self.counters {
-                        // u64::MAX is CounterGroup's never-written sentinel.
-                        counter.set(slot, u64::MAX);
+                    for map in &mut self.maps {
+                        map.identity.release(slot);
+                        map.zero::<T>(slot);
+                        for counter in &map.counters {
+                            // u64::MAX is CounterGroup's never-written sentinel.
+                            counter.set(slot, u64::MAX);
+                        }
                     }
                 }
-            }
-            if let Some(new) = &after {
-                if !same_device {
-                    self.zero(slot);
+                SlotChange::Occupy { slot } => {
+                    let Some(new) = assignment.slots[slot].as_ref() else {
+                        continue;
+                    };
+                    for map in &mut self.maps {
+                        map.zero::<T>(slot);
+                    }
                     if let Err(e) = self.lookup.update(
-                        &new.dev.to_ne_bytes(),
+                        &new.dev().to_ne_bytes(),
                         &(slot as u32).to_ne_bytes(),
                         MapFlags::ANY,
                     ) {
                         warn!(
-                            "filesystem slots: could not map {} ({}) to slot {slot}: {e}",
-                            new.mount, new.devnum
+                            "{}: could not map {} to slot {slot}: {e}",
+                            T::NAME,
+                            new.describe()
                         );
                     }
+                    let labels = new.labels();
+                    for map in &self.maps {
+                        map.identity.assign(slot, labels.clone());
+                    }
                 }
-                // A relabel (same device, moved mount point) is a set too.
-                self.identity.assign(slot, new.labels());
+                SlotChange::Relabel { slot } => {
+                    if let Some(new) = assignment.slots[slot].as_ref() {
+                        let labels = new.labels();
+                        for map in &self.maps {
+                            map.identity.assign(slot, labels.clone());
+                        }
+                    }
+                }
             }
         }
         // Stored before the next `finish()`, as the bound contract requires.
-        self.group.set_member_bound(assignment.bound());
+        for map in &self.maps {
+            map.group.set_member_bound(assignment.bound());
+        }
         self.applied = assignment;
     }
 
+    /// Sum each occupied slot over the CPUs and publish, one acquisition per
+    /// map. Slot 0 moving since the last refresh asks the table for a
+    /// rescan, so a device the table does not know yet gets its slot on the
+    /// refresh after next (this one notices, the next one's `current()`
+    /// rescans and applies). Slot 0 always moves a little at startup: the
+    /// programs attach before `new()` fills the lookup map, so the first
+    /// events land there.
+    pub fn refresh(&mut self) {
+        self.apply(T::current());
+
+        let members = self.applied.members();
+        let mut other_moved = false;
+
+        for map in &mut self.maps {
+            let bank_width = map.counter_map.bank_width();
+            let mut sums = vec![0u64; map.counters.len()];
+
+            let acq = map.group.acquire();
+
+            for &slot in &members {
+                sum_slot(
+                    map.counter_map.values(),
+                    slot,
+                    bank_width,
+                    T::SLOTS,
+                    possible_cpus(),
+                    &mut sums,
+                );
+                for (counter, sum) in map.counters.iter().zip(&sums) {
+                    counter.set(slot, *sum);
+                }
+                if slot == 0 && map.other != sums {
+                    other_moved = true;
+                    map.other.copy_from_slice(&sums);
+                }
+            }
+
+            acq.finish();
+        }
+
+        if other_moved {
+            T::request_rescan();
+        }
+    }
+}
+
+impl SlotMap<'_> {
     /// Zero every CPU's bank for `slot`. Only called while no device maps to
     /// the slot, so no BPF increment races the stores (see `values_mut`).
-    fn zero(&mut self, slot: usize) {
+    fn zero<T: SlotTable>(&mut self, slot: usize) {
         let bank_width = self.counter_map.bank_width();
         let width = self.counters.len();
         let values = self.counter_map.values_mut();
-        for cpu in 0..MAX_CPUS {
-            let base = filesystem_index(cpu, slot, 0, bank_width);
+        for cpu in 0..possible_cpus() {
+            let base = slot_index(cpu, slot, 0, bank_width, T::SLOTS);
             values[base..base + width].fill(0);
         }
     }
+}
 
-    /// Sum each occupied slot over the CPUs and publish. Slot 0 moving since
-    /// the last refresh asks the registry for a rescan, so a device the table
-    /// does not know yet gets its slot on the refresh after next (this one
-    /// notices, the next one's `current()` rescans and applies). Slot 0 always
-    /// moves a little at startup: the programs attach before `new()` fills the
-    /// lookup map, so the first events land there.
-    pub fn refresh(&mut self) {
-        self.apply(super::filesystems::current());
-
-        let bank_width = self.counter_map.bank_width();
-        let width = self.counters.len();
-        let members = self.applied.members();
-        let mut sums = vec![0u64; width];
-
-        let acq = self.group.acquire();
-        let mut other_moved = false;
-
-        for &slot in &members {
-            sums.fill(0);
-            {
-                let counters = self.counter_map.values();
-                for cpu in 0..possible_cpus() {
-                    let base = filesystem_index(cpu, slot, 0, bank_width);
-                    for (sum, value) in sums.iter_mut().zip(&counters[base..base + width]) {
-                        *sum = sum.wrapping_add(*value);
-                    }
-                }
-            }
-            for (counter, sum) in self.counters.iter().zip(&sums) {
-                counter.set(slot, *sum);
-            }
-            if slot == 0 && self.other != sums {
-                other_moved = true;
-                self.other.copy_from_slice(&sums);
-            }
-        }
-
-        acq.finish();
-
-        if other_moved {
-            super::filesystems::request_rescan();
+/// Sum `slot`'s bank over `cpus` CPUs into `sums` (one entry per counter).
+pub(crate) fn sum_slot(
+    values: &[u64],
+    slot: usize,
+    bank_width: usize,
+    slots: usize,
+    cpus: usize,
+    sums: &mut [u64],
+) {
+    sums.fill(0);
+    let width = sums.len();
+    for cpu in 0..cpus {
+        let base = slot_index(cpu, slot, 0, bank_width, slots);
+        for (sum, value) in sums.iter_mut().zip(&values[base..base + width]) {
+            *sum = sum.wrapping_add(*value);
         }
     }
 }
@@ -709,23 +791,66 @@ mod cgroup_shard_tests {
 }
 
 #[cfg(test)]
-mod filesystem_layout_tests {
+mod slot_layout_tests {
     use super::*;
+    use crate::agent::bpf::block_devices::MAX_BLOCK_DEVICES;
+    use crate::agent::MAX_FILESYSTEMS;
 
-    /// The BPF side computes `(cpu * MAX_FILESYSTEMS + slot) * width + counter`;
-    /// the reader must agree, and two CPUs must never share a bank.
+    /// The BPF side computes `(cpu * SLOTS + slot) * width + counter`; the
+    /// reader must agree, and two CPUs must never share a bank.
     #[test]
-    fn filesystem_index_matches_the_bpf_layout_and_separates_cpus() {
-        let width = 16;
-        assert_eq!(filesystem_index(0, 0, 0, width), 0);
-        assert_eq!(filesystem_index(0, 1, 0, width), width);
-        assert_eq!(filesystem_index(0, 1, 5, width), width + 5);
-        assert_eq!(filesystem_index(1, 0, 0, width), MAX_FILESYSTEMS * width);
-        assert_eq!(
-            filesystem_index(3, 7, 2, width),
-            (3 * MAX_FILESYSTEMS + 7) * width + 2
-        );
-        // A bank is a whole number of cachelines, so CPU banks never share one.
-        assert_eq!((MAX_FILESYSTEMS * width * COUNTER_SIZE) % CACHELINE_SIZE, 0);
+    fn slot_index_matches_the_bpf_layout_and_separates_cpus() {
+        for slots in [MAX_FILESYSTEMS, MAX_BLOCK_DEVICES] {
+            let width = 16;
+            assert_eq!(slot_index(0, 0, 0, width, slots), 0);
+            assert_eq!(slot_index(0, 1, 0, width, slots), width);
+            assert_eq!(slot_index(0, 1, 5, width, slots), width + 5);
+            assert_eq!(slot_index(1, 0, 0, width, slots), slots * width);
+            assert_eq!(
+                slot_index(3, 7, 2, width, slots),
+                (3 * slots + 7) * width + 2
+            );
+            // A bank is a whole number of cachelines, so CPU banks never share one.
+            assert_eq!((slots * width * COUNTER_SIZE) % CACHELINE_SIZE, 0);
+        }
+    }
+
+    /// `bpf/block_device.h` indexes with the same formula.
+    #[test]
+    fn the_block_device_header_has_the_same_layout() {
+        let header = include_str!("block_device.h");
+        assert!(header.contains("return (cpu * MAX_BLOCK_DEVICES + slot) * width + counter;"));
+    }
+
+    /// Each slot sums only its own bank, over every CPU: the per-device
+    /// values add up to the host total, and one device's counts never land
+    /// in another's series.
+    #[test]
+    fn each_slot_sums_its_own_bank_over_the_cpus() {
+        let slots = MAX_BLOCK_DEVICES;
+        let bank = 8;
+        let cpus = 4;
+        let mut values = vec![0u64; cpus * slots * bank];
+        // read ops (counter 0) on three slots from different CPUs
+        values[slot_index(0, 0, 0, bank, slots)] = 1;
+        values[slot_index(1, 2, 0, bank, slots)] = 10;
+        values[slot_index(3, 2, 0, bank, slots)] = 20;
+        values[slot_index(2, 63, 0, bank, slots)] = 300;
+        values[slot_index(2, 63, 4, bank, slots)] = 4096;
+        let mut sums = vec![0u64; 8];
+        let mut total = 0;
+        for slot in [0, 2, 63] {
+            sum_slot(&values, slot, bank, slots, cpus, &mut sums);
+            total += sums[0];
+            match slot {
+                0 => assert_eq!(sums[0], 1),
+                2 => assert_eq!(sums[0], 30),
+                63 => assert_eq!((sums[0], sums[4]), (300, 4096)),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(total, 331, "the sum over slots is the host total");
+        sum_slot(&values, 1, bank, slots, cpus, &mut sums);
+        assert_eq!(sums, vec![0; 8], "an empty slot reads nothing");
     }
 }

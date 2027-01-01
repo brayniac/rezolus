@@ -111,6 +111,42 @@ fn write_cgroup_shard_table(object: &mut OpenObject) -> Result<(), String> {
     Err("no .rodata map for cgroup_shard_of_cpu".to_string())
 }
 
+/// A per-device counter registration: the counter map, the lookup map, the
+/// metrics, the group and the identity.
+type SlotRegistration = (
+    &'static str,
+    &'static str,
+    Vec<&'static CounterGroup>,
+    &'static AcquisitionGroup,
+    &'static SlotIdentity,
+);
+
+/// A per-device counter map, without its lookup map.
+type SlotMapRegistration = (
+    &'static str,
+    Vec<&'static CounterGroup>,
+    &'static AcquisitionGroup,
+    &'static SlotIdentity,
+);
+
+/// Group per-device counter registrations by the lookup map they index
+/// through, in registration order. One reader per lookup map, because the
+/// reader that writes a lookup map must zero a slot's banks in every map
+/// indexed through it before it maps the slot's new device.
+fn by_lookup(
+    registrations: Vec<SlotRegistration>,
+) -> Vec<(&'static str, Vec<SlotMapRegistration>)> {
+    let mut grouped: Vec<(&'static str, Vec<SlotMapRegistration>)> = Vec::new();
+    for (name, lookup, counters, group, identity) in registrations {
+        let entry = (name, counters, group, identity);
+        match grouped.iter_mut().find(|(l, _)| *l == lookup) {
+            Some((_, members)) => members.push(entry),
+            None => grouped.push((lookup, vec![entry])),
+        }
+    }
+    grouped
+}
+
 #[cfg(test)]
 mod batch_by_group_tests {
     use super::*;
@@ -679,14 +715,10 @@ pub struct Builder<T: 'static + SkelBuilder<'static>> {
     /// Per-filesystem counter maps: the counters map, the `dev_t → slot`
     /// lookup map, the per-slot metrics, their group and the identity that
     /// labels the slots. See `filesystem_counters`.
-    #[allow(clippy::type_complexity)]
-    filesystem_counters: Vec<(
-        &'static str,
-        &'static str,
-        Vec<&'static CounterGroup>,
-        &'static AcquisitionGroup,
-        &'static metriken::group::SlotIdentity,
-    )>,
+    filesystem_counters: Vec<SlotRegistration>,
+    /// Per-block-device counter maps, laid out as the per-filesystem ones
+    /// with `bpf/block_device.h`'s slot count. See `block_device_counters`.
+    block_device_counters: Vec<SlotRegistration>,
     #[allow(clippy::type_complexity)]
     ringbuf_handler: Vec<(&'static str, fn(&[u8]) -> i32)>,
     map_sweeps: Vec<Sweep>,
@@ -744,6 +776,7 @@ where
             packed_counters: Vec::new(),
             cgroup_counters: Vec::new(),
             filesystem_counters: Vec::new(),
+            block_device_counters: Vec::new(),
             ringbuf_handler: Vec::new(),
             map_sweeps: Vec::new(),
             btf_path: config.general().btf_path().map(|s| s.to_string()),
@@ -926,6 +959,45 @@ where
                         crate::agent::sampler_status::set_failed(self.name, e.to_string());
                         return Err(e);
                     }
+                }
+            }
+
+            // Per-device counter maps (`.filesystem_counters()`,
+            // `.block_device_counters()`) are declared with MAX_CPUS x SLOTS
+            // banks (`fs_counter_idx()` in filesystem.h, `bdev_counter_idx()`
+            // in block_device.h). As with the histograms, each is set to the
+            // possible CPUs' banks before load: the index puts CPU first, so
+            // the banks of CPUs past `possible_cpus()` are the tail of the
+            // map, and the reader (`SlotCounters`) reads only the ones kept.
+            let slotted: Vec<&'static str> = self
+                .filesystem_counters
+                .iter()
+                .map(|(name, ..)| *name)
+                .chain(self.block_device_counters.iter().map(|(name, ..)| *name))
+                .collect();
+            for mut map in open_skel.open_object_mut().maps_mut() {
+                let map_name = map.name().to_string_lossy().to_string();
+                if !slotted.iter().any(|name| *name == map_name) {
+                    continue;
+                }
+                let declared = map.max_entries() as usize;
+                if declared % MAX_CPUS != 0 {
+                    let msg = format!(
+                        "per-device map '{map_name}' has {declared} entries, not a multiple of \
+                         {MAX_CPUS} CPUs"
+                    );
+                    error!("{}: {msg}", self.name);
+                    let e = libbpf_rs::Error::from(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        msg.clone(),
+                    ));
+                    crate::agent::sampler_status::set_failed(self.name, msg);
+                    return Err(e);
+                }
+                let entries = declared / MAX_CPUS * possible_cpus();
+                if let Err(e) = map.set_max_entries(entries as u32) {
+                    crate::agent::sampler_status::set_failed(self.name, e.to_string());
+                    return Err(e);
                 }
             }
 
@@ -1140,19 +1212,37 @@ where
                 .map(|(name, counters, group)| CpuCounters::new(skel.map(name), counters, group))
                 .collect();
 
-            let mut filesystem_counters: Vec<FilesystemCounters> = self
-                .filesystem_counters
-                .into_iter()
-                .map(|(name, lookup, counters, group, identity)| {
-                    FilesystemCounters::new(
-                        skel.map(name),
-                        skel.map(lookup),
-                        counters,
-                        group,
-                        identity,
-                    )
-                })
-                .collect();
+            let mut filesystem_counters: Vec<FilesystemCounters> =
+                by_lookup(self.filesystem_counters)
+                    .into_iter()
+                    .map(|(lookup, members)| {
+                        FilesystemCounters::new(
+                            skel.map(lookup),
+                            members
+                                .into_iter()
+                                .map(|(name, counters, group, identity)| {
+                                    (skel.map(name), counters, group, identity)
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect();
+
+            let mut block_device_counters: Vec<BlockDeviceCounters> =
+                by_lookup(self.block_device_counters)
+                    .into_iter()
+                    .map(|(lookup, members)| {
+                        BlockDeviceCounters::new(
+                            skel.map(lookup),
+                            members
+                                .into_iter()
+                                .map(|(name, counters, group, identity)| {
+                                    (skel.map(name), counters, group, identity)
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect();
 
             debug!(
                 "{} initializing perf counters for: {} events",
@@ -1439,6 +1529,10 @@ where
                     v.refresh();
                 }
 
+                for v in &mut block_device_counters {
+                    v.refresh();
+                }
+
                 for v in &mut packed_counters {
                     v.refresh();
                 }
@@ -1604,7 +1698,8 @@ where
     }
 
     /// Register a set of per-filesystem counters: `name` is a BPF map laid
-    /// out as `MAX_CPUS × MAX_FILESYSTEMS` cacheline-padded banks and
+    /// out as `MAX_CPUS × MAX_FILESYSTEMS` cacheline-padded banks (sized to
+    /// the possible CPUs before load) and
     /// `lookup` the `dev_t → slot` hash the program indexes it with (both
     /// from `bpf/filesystem.h`). Each `counters` entry is a `CounterGroup`
     /// of `MAX_FILESYSTEMS` slots, in the map's counter order; `identity`
@@ -1619,6 +1714,27 @@ where
         identity: &'static metriken::group::SlotIdentity,
     ) -> Self {
         self.filesystem_counters
+            .push((name, lookup, counters, group, identity));
+        self
+    }
+
+    /// Register a set of per-block-device counters: `name` is a BPF map laid
+    /// out as `MAX_CPUS × MAX_BLOCK_DEVICES` cacheline-padded banks (sized to
+    /// the possible CPUs before load) and `lookup` the `dev_t → slot` hash
+    /// the program indexes it with (both from `bpf/block_device.h`). Each
+    /// `counters` entry is a `CounterGroup` of `MAX_BLOCK_DEVICES` slots, in
+    /// the map's counter order; `identity` labels the slots with the disk
+    /// (`device`). `group` brackets this map's refresh (single writer). See
+    /// `SlotCounters` and `bpf/block_devices.rs`.
+    pub fn block_device_counters(
+        mut self,
+        name: &'static str,
+        lookup: &'static str,
+        counters: Vec<&'static CounterGroup>,
+        group: &'static AcquisitionGroup,
+        identity: &'static metriken::group::SlotIdentity,
+    ) -> Self {
+        self.block_device_counters
             .push((name, lookup, counters, group, identity));
         self
     }

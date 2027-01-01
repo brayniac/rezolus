@@ -1,8 +1,10 @@
+pub mod block_devices;
 mod builder;
 mod counters;
 pub mod drivers;
 pub mod filesystems;
 mod histogram;
+pub mod slots;
 mod sync_primitive;
 
 pub use builder::Builder as BpfBuilder;
@@ -1447,7 +1449,9 @@ fn whole_pages<T>(count: usize) -> usize {
     (count * std::mem::size_of::<T>()).div_ceil(PAGE_SIZE)
 }
 
-use counters::{CgroupCounters, Counters, CpuCounters, FilesystemCounters, PackedCounters};
+use counters::{
+    BlockDeviceCounters, CgroupCounters, Counters, CpuCounters, FilesystemCounters, PackedCounters,
+};
 use histogram::{Histogram, HistogramBatch, HISTOGRAM_SLICES};
 pub use sync_primitive::SyncPrimitive;
 

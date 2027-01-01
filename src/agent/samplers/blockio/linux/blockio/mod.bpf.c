@@ -11,11 +11,18 @@
 // `blockio_latency`, with a program each on `block_rq_complete`, and each
 // program on a hook pays its own dispatch
 // (docs/journal/2026-10-03-one-program-per-hook.md).
+//
+// The counts (ops, bytes, errors, requeues) are kept per disk: each CPU has a
+// bank per block device slot (bpf/block_device.h), and userspace labels the
+// slot with the disk's name (`device`). The size and latency histograms stay
+// host-wide; a histogram per disk costs a slot's worth of per-CPU slices,
+// 3968 bytes x CPUs x 16 histograms per disk (see docs/metrics.md).
 
 #include <vmlinux.h>
 #include "../../../agent/bpf/btf_read.h"
 #include "../../../agent/bpf/core_fixes.h"
 #include "../../../agent/bpf/helpers.h"
+#include "../../../agent/bpf/block_device.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
@@ -106,7 +113,7 @@ const volatile __u8 latency = 0;
 #define ERRNO_ETIMEDOUT (-110)  // BLK_STS_TIMEOUT
 #define ERRNO_EREMOTEIO (-121)  // BLK_STS_TARGET
 
-// counters
+// counters[(cpu * MAX_BLOCK_DEVICES + slot) * COUNTER_GROUP_WIDTH + counter]
 // 0 - read ops
 // 1 - write ops
 // 2 - flush ops
@@ -120,7 +127,7 @@ struct {
     __uint(map_flags, BPF_F_MMAPABLE);
     __type(key, u32);
     __type(value, u64);
-    __uint(max_entries, MAX_CPUS* COUNTER_GROUP_WIDTH);
+    __uint(max_entries, MAX_CPUS* MAX_BLOCK_DEVICES* COUNTER_GROUP_WIDTH);
 } counters SEC(".maps");
 
 struct {
@@ -155,22 +162,22 @@ struct {
     __uint(max_entries, HISTOGRAM_BUCKETS * HISTOGRAM_SLICES);
 } discard_size SEC(".maps");
 
-// errors[cpu * ERR_BANK_WIDTH + op * ERR_BUCKETS + cls]
+// errors[(cpu * MAX_BLOCK_DEVICES + slot) * ERR_BANK_WIDTH + op * ERR_BUCKETS + cls]
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(map_flags, BPF_F_MMAPABLE);
     __type(key, u32);
     __type(value, u64);
-    __uint(max_entries, MAX_CPUS* ERR_BANK_WIDTH);
+    __uint(max_entries, MAX_CPUS* MAX_BLOCK_DEVICES* ERR_BANK_WIDTH);
 } errors SEC(".maps");
 
-// requeues[cpu * REQ_BANK_WIDTH + op]
+// requeues[(cpu * MAX_BLOCK_DEVICES + slot) * REQ_BANK_WIDTH + op]
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(map_flags, BPF_F_MMAPABLE);
     __type(key, u32);
     __type(value, u64);
-    __uint(max_entries, MAX_CPUS* REQ_BANK_WIDTH);
+    __uint(max_entries, MAX_CPUS* MAX_BLOCK_DEVICES* REQ_BANK_WIDTH);
 } requeues SEC(".maps");
 
 // Upper bound on a request phase we are willing to believe. The block layer's
@@ -374,12 +381,19 @@ static __always_inline int classify_error(int error) {
     }
 }
 
-// The requests part: ops, bytes, size and errors for the request's op.
-static void __always_inline count_request(u32 op, int error, unsigned int nr_bytes) {
+// The requests part: ops, bytes, size and errors for the request's op, the
+// counts under the slot of the request's disk. A request whose disk the slot
+// table does not know, or that has none, is counted in slot 0 ("other"), so
+// every counted request is counted under exactly one slot.
+static void __always_inline count_request(struct request* rq, u32 op, int error,
+                                          unsigned int nr_bytes, bool btf) {
     u32 idx;
 
     if (op < COUNTER_GROUP_WIDTH / 2) {
-        idx = COUNTER_GROUP_WIDTH * bpf_get_smp_processor_id() + op;
+        u32 cpu = bpf_get_smp_processor_id();
+        u32 slot = request_slot(rq, btf);
+
+        idx = bdev_counter_idx(cpu, slot, op, COUNTER_GROUP_WIDTH);
         array_incr(&counters, idx);
 
         idx = idx + COUNTER_GROUP_WIDTH / 2;
@@ -414,7 +428,7 @@ static void __always_inline count_request(u32 op, int error, unsigned int nr_byt
             // completion more instructions than the single test does.
             barrier_var(error);
             int cls = classify_error(error);
-            idx = bpf_get_smp_processor_id() * ERR_BANK_WIDTH + op * ERR_BUCKETS + cls;
+            idx = bdev_counter_idx(cpu, slot, op * ERR_BUCKETS + cls, ERR_BANK_WIDTH);
             array_incr(&errors, idx);
         }
     }
@@ -488,7 +502,7 @@ static int __always_inline handle_block_rq_complete(struct request* rq, int erro
     u32 op = BTF_READ(btf, rq, cmd_flags) & REQ_OP_MASK;
 
     if (requests) {
-        count_request(op, error, nr_bytes);
+        count_request(rq, op, error, nr_bytes, btf);
     }
 
     if (latency) {
@@ -504,7 +518,10 @@ static int __always_inline handle_block_rq_requeue(struct request* rq) {
     if (op >= OP_BUCKETS)
         return 0;
 
-    u32 idx = bpf_get_smp_processor_id() * REQ_BANK_WIDTH + op;
+    // BPF_CORE_READ throughout, as for cmd_flags: the pointer comes from the
+    // raw context in both programs (see block_rq_tp_request).
+    u32 slot = request_slot(rq, false);
+    u32 idx = bdev_counter_idx(bpf_get_smp_processor_id(), slot, op, REQ_BANK_WIDTH);
     array_incr(&requeues, idx);
     return 0;
 }

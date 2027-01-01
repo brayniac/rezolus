@@ -4,6 +4,24 @@ use metriken::*;
 use crate::agent::timing::AcquisitionGroup;
 use linkme::distributed_slice;
 
+/// A `blockio` counter. The Linux sampler counts it per disk in BPF: one
+/// `CounterGroup` entry per block device slot, labeled `device` (slot 0 is
+/// `device="other"`; see `crate::agent::bpf::block_devices`), so the sum over
+/// `device` is the host total. Elsewhere (the macOS sampler, and the
+/// fallback that keeps metric identity) it is one host-wide counter, as
+/// before.
+macro_rules! device_counter {
+    ($(#[$attr:meta])* $vis:vis static $name:ident;) => {
+        #[cfg(target_os = "linux")]
+        $(#[$attr])*
+        $vis static $name: CounterGroup = CounterGroup::new(crate::agent::MAX_BLOCK_DEVICES);
+
+        #[cfg(not(target_os = "linux"))]
+        $(#[$attr])*
+        $vis static $name: LazyCounter = LazyCounter::new(Counter::default);
+    };
+}
+
 // The `blockio` sampler replaced `blockio_requests` and `blockio_latency`;
 // the acquisition groups keep the names they had under those samplers.
 //
@@ -120,61 +138,77 @@ pub static BLOCKIO_FLUSH_SIZE: RwLockCounterHistogram =
 pub static BLOCKIO_DISCARD_SIZE: RwLockCounterHistogram =
     RwLockCounterHistogram::new(HISTOGRAM_GROUPING_POWER, 64);
 
-#[metric(
-    name = "blockio_operations",
-    description = "The number of completed operations for block devices",
-    metadata = { op = "read", unit = "operations", acq_group = "blockio_requests_counters" }
-)]
-pub static BLOCKIO_READ_OPS: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_operations",
+        description = "The number of completed operations for block devices",
+        metadata = { op = "read", unit = "operations", acq_group = "blockio_requests_counters" }
+    )]
+    pub static BLOCKIO_READ_OPS;
+}
 
-#[metric(
-    name = "blockio_operations",
-    description = "The number of completed operations for block devices",
-    metadata = { op = "write", unit = "operations", acq_group = "blockio_requests_counters" }
-)]
-pub static BLOCKIO_WRITE_OPS: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_operations",
+        description = "The number of completed operations for block devices",
+        metadata = { op = "write", unit = "operations", acq_group = "blockio_requests_counters" }
+    )]
+    pub static BLOCKIO_WRITE_OPS;
+}
 
-#[metric(
-    name = "blockio_operations",
-    description = "The number of completed operations for block devices",
-    metadata = { op = "discard", unit = "operations", acq_group = "blockio_requests_counters" }
-)]
-pub static BLOCKIO_DISCARD_OPS: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_operations",
+        description = "The number of completed operations for block devices",
+        metadata = { op = "discard", unit = "operations", acq_group = "blockio_requests_counters" }
+    )]
+    pub static BLOCKIO_DISCARD_OPS;
+}
 
-#[metric(
-    name = "blockio_operations",
-    description = "The number of completed operations for block devices",
-    metadata = { op = "flush", unit = "operations", acq_group = "blockio_requests_counters" }
-)]
-pub static BLOCKIO_FLUSH_OPS: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_operations",
+        description = "The number of completed operations for block devices",
+        metadata = { op = "flush", unit = "operations", acq_group = "blockio_requests_counters" }
+    )]
+    pub static BLOCKIO_FLUSH_OPS;
+}
 
-#[metric(
-    name = "blockio_bytes",
-    description = "The number of bytes transferred for block device operations",
-    metadata = { op = "read", unit = "bytes", acq_group = "blockio_requests_counters" }
-)]
-pub static BLOCKIO_READ_BYTES: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_bytes",
+        description = "The number of bytes transferred for block device operations",
+        metadata = { op = "read", unit = "bytes", acq_group = "blockio_requests_counters" }
+    )]
+    pub static BLOCKIO_READ_BYTES;
+}
 
-#[metric(
-    name = "blockio_bytes",
-    description = "The number of bytes transferred for block device operations",
-    metadata = { op = "write", unit = "bytes", acq_group = "blockio_requests_counters" }
-)]
-pub static BLOCKIO_WRITE_BYTES: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_bytes",
+        description = "The number of bytes transferred for block device operations",
+        metadata = { op = "write", unit = "bytes", acq_group = "blockio_requests_counters" }
+    )]
+    pub static BLOCKIO_WRITE_BYTES;
+}
 
-#[metric(
-    name = "blockio_bytes",
-    description = "The number of bytes transferred for block device operations",
-    metadata = { op = "discard", unit = "bytes", acq_group = "blockio_requests_counters" }
-)]
-pub static BLOCKIO_DISCARD_BYTES: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_bytes",
+        description = "The number of bytes transferred for block device operations",
+        metadata = { op = "discard", unit = "bytes", acq_group = "blockio_requests_counters" }
+    )]
+    pub static BLOCKIO_DISCARD_BYTES;
+}
 
-#[metric(
-    name = "blockio_bytes",
-    description = "The number of bytes transferred for block device operations",
-    metadata = { op = "flush", unit = "bytes", acq_group = "blockio_requests_counters" }
-)]
-pub static BLOCKIO_FLUSH_BYTES: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_bytes",
+        description = "The number of bytes transferred for block device operations",
+        metadata = { op = "flush", unit = "bytes", acq_group = "blockio_requests_counters" }
+    )]
+    pub static BLOCKIO_FLUSH_BYTES;
+}
 
 /*
  * blockio_errors — terminal block IO failures bucketed by op and
@@ -198,204 +232,260 @@ pub static BLOCKIO_FLUSH_BYTES: LazyCounter = LazyCounter::new(Counter::default)
  */
 
 // op = read
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "read", error = "io", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_READ_ERR_IO: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "read", error = "io", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_READ_ERR_IO;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "read", error = "timeout", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_READ_ERR_TIMEOUT: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "read", error = "timeout", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_READ_ERR_TIMEOUT;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "read", error = "nospc", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_READ_ERR_NOSPC: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "read", error = "nospc", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_READ_ERR_NOSPC;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "read", error = "target", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_READ_ERR_TARGET: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "read", error = "target", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_READ_ERR_TARGET;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "read", error = "protection", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_READ_ERR_PROTECTION: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "read", error = "protection", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_READ_ERR_PROTECTION;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "read", error = "unsupported", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_READ_ERR_UNSUPPORTED: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "read", error = "unsupported", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_READ_ERR_UNSUPPORTED;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "read", error = "other", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_READ_ERR_OTHER: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "read", error = "other", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_READ_ERR_OTHER;
+}
 
 // op = write
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "write", error = "io", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_WRITE_ERR_IO: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "write", error = "io", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_WRITE_ERR_IO;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "write", error = "timeout", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_WRITE_ERR_TIMEOUT: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "write", error = "timeout", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_WRITE_ERR_TIMEOUT;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "write", error = "nospc", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_WRITE_ERR_NOSPC: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "write", error = "nospc", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_WRITE_ERR_NOSPC;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "write", error = "target", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_WRITE_ERR_TARGET: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "write", error = "target", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_WRITE_ERR_TARGET;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "write", error = "protection", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_WRITE_ERR_PROTECTION: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "write", error = "protection", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_WRITE_ERR_PROTECTION;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "write", error = "unsupported", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_WRITE_ERR_UNSUPPORTED: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "write", error = "unsupported", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_WRITE_ERR_UNSUPPORTED;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "write", error = "other", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_WRITE_ERR_OTHER: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "write", error = "other", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_WRITE_ERR_OTHER;
+}
 
 // op = flush
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "flush", error = "io", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_FLUSH_ERR_IO: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "flush", error = "io", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_FLUSH_ERR_IO;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "flush", error = "timeout", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_FLUSH_ERR_TIMEOUT: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "flush", error = "timeout", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_FLUSH_ERR_TIMEOUT;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "flush", error = "nospc", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_FLUSH_ERR_NOSPC: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "flush", error = "nospc", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_FLUSH_ERR_NOSPC;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "flush", error = "target", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_FLUSH_ERR_TARGET: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "flush", error = "target", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_FLUSH_ERR_TARGET;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "flush", error = "protection", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_FLUSH_ERR_PROTECTION: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "flush", error = "protection", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_FLUSH_ERR_PROTECTION;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "flush", error = "unsupported", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_FLUSH_ERR_UNSUPPORTED: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "flush", error = "unsupported", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_FLUSH_ERR_UNSUPPORTED;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "flush", error = "other", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_FLUSH_ERR_OTHER: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "flush", error = "other", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_FLUSH_ERR_OTHER;
+}
 
 // op = discard
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "discard", error = "io", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_DISCARD_ERR_IO: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "discard", error = "io", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_DISCARD_ERR_IO;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "discard", error = "timeout", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_DISCARD_ERR_TIMEOUT: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "discard", error = "timeout", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_DISCARD_ERR_TIMEOUT;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "discard", error = "nospc", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_DISCARD_ERR_NOSPC: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "discard", error = "nospc", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_DISCARD_ERR_NOSPC;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "discard", error = "target", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_DISCARD_ERR_TARGET: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "discard", error = "target", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_DISCARD_ERR_TARGET;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "discard", error = "protection", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_DISCARD_ERR_PROTECTION: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "discard", error = "protection", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_DISCARD_ERR_PROTECTION;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "discard", error = "unsupported", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_DISCARD_ERR_UNSUPPORTED: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "discard", error = "unsupported", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_DISCARD_ERR_UNSUPPORTED;
+}
 
-#[metric(
-    name = "blockio_errors",
-    description = "Terminal block IO failures",
-    metadata = { op = "discard", error = "other", unit = "operations", acq_group = "blockio_requests_errors" }
-)]
-pub static BLOCKIO_DISCARD_ERR_OTHER: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_errors",
+        description = "Terminal block IO failures",
+        metadata = { op = "discard", error = "other", unit = "operations", acq_group = "blockio_requests_errors" }
+    )]
+    pub static BLOCKIO_DISCARD_ERR_OTHER;
+}
 
 /*
  * blockio_requeues — block layer put a request back on the queue
@@ -404,33 +494,41 @@ pub static BLOCKIO_DISCARD_ERR_OTHER: LazyCounter = LazyCounter::new(Counter::de
  * terminal errors.
  */
 
-#[metric(
-    name = "blockio_requeues",
-    description = "Block IO requests put back on the queue for retry",
-    metadata = { op = "read", unit = "operations", acq_group = "blockio_requests_requeues" }
-)]
-pub static BLOCKIO_READ_REQUEUE: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_requeues",
+        description = "Block IO requests put back on the queue for retry",
+        metadata = { op = "read", unit = "operations", acq_group = "blockio_requests_requeues" }
+    )]
+    pub static BLOCKIO_READ_REQUEUE;
+}
 
-#[metric(
-    name = "blockio_requeues",
-    description = "Block IO requests put back on the queue for retry",
-    metadata = { op = "write", unit = "operations", acq_group = "blockio_requests_requeues" }
-)]
-pub static BLOCKIO_WRITE_REQUEUE: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_requeues",
+        description = "Block IO requests put back on the queue for retry",
+        metadata = { op = "write", unit = "operations", acq_group = "blockio_requests_requeues" }
+    )]
+    pub static BLOCKIO_WRITE_REQUEUE;
+}
 
-#[metric(
-    name = "blockio_requeues",
-    description = "Block IO requests put back on the queue for retry",
-    metadata = { op = "flush", unit = "operations", acq_group = "blockio_requests_requeues" }
-)]
-pub static BLOCKIO_FLUSH_REQUEUE: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_requeues",
+        description = "Block IO requests put back on the queue for retry",
+        metadata = { op = "flush", unit = "operations", acq_group = "blockio_requests_requeues" }
+    )]
+    pub static BLOCKIO_FLUSH_REQUEUE;
+}
 
-#[metric(
-    name = "blockio_requeues",
-    description = "Block IO requests put back on the queue for retry",
-    metadata = { op = "discard", unit = "operations", acq_group = "blockio_requests_requeues" }
-)]
-pub static BLOCKIO_DISCARD_REQUEUE: LazyCounter = LazyCounter::new(Counter::default);
+device_counter! {
+    #[metric(
+        name = "blockio_requeues",
+        description = "Block IO requests put back on the queue for retry",
+        metadata = { op = "discard", unit = "operations", acq_group = "blockio_requests_requeues" }
+    )]
+    pub static BLOCKIO_DISCARD_REQUEUE;
+}
 
 /*
  * latency

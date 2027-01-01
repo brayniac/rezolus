@@ -100,6 +100,10 @@ pub const MAX_PID: usize = 4194304;
 /// is "other", 63 are assignable. See `bpf/filesystems.rs`.
 pub const MAX_FILESYSTEMS: usize = 64;
 
+/// The number of block device slots the per-disk `blockio` counters carry:
+/// slot 0 is "other", 63 are assignable. See `bpf/block_devices.rs`.
+pub const MAX_BLOCK_DEVICES: usize = 64;
+
 /// Runs Rezolus in `agent` mode in which it gathers systems telemetry and
 /// exposes metrics on an OTel/Prometheus compatible endpoint and a
 /// Rezolus-specific msgpack endpoint.

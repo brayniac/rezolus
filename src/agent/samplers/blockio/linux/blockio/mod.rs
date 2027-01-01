@@ -6,7 +6,8 @@
 //! And produces these stats:
 //! * `blockio_bytes`, `blockio_operations`, `blockio_size`, `blockio_errors`
 //!   (labeled by `op` and `error` class) and `blockio_requeues` (part
-//!   `requests`)
+//!   `requests`). The counters carry `device`, the disk the request belongs
+//!   to (`crate::agent::bpf::block_devices`); `blockio_size` is host-wide
 //! * `blockio_queue_latency`, `blockio_device_latency` and
 //!   `blockio_total_latency` (part `latency`), read from the kernel's own
 //!   per-request timestamps at completion (see
@@ -32,6 +33,66 @@ use stats::*;
 use crate::agent::*;
 
 use std::sync::Arc;
+
+/// What a block device slot means, one identity per counter map, since each
+/// map's reader assigns and releases its slots.
+static COUNTERS_IDENTITY: metriken::group::SlotIdentity =
+    metriken::group::SlotIdentity::grouped(COUNTERS_IDENTITY_GROUPS);
+
+static COUNTERS_IDENTITY_GROUPS: &[&[&dyn metriken::group::SlotMetadata]] = &[&[
+    &BLOCKIO_READ_OPS,
+    &BLOCKIO_WRITE_OPS,
+    &BLOCKIO_FLUSH_OPS,
+    &BLOCKIO_DISCARD_OPS,
+    &BLOCKIO_READ_BYTES,
+    &BLOCKIO_WRITE_BYTES,
+    &BLOCKIO_FLUSH_BYTES,
+    &BLOCKIO_DISCARD_BYTES,
+]];
+
+static ERRORS_IDENTITY: metriken::group::SlotIdentity =
+    metriken::group::SlotIdentity::grouped(ERRORS_IDENTITY_GROUPS);
+
+static ERRORS_IDENTITY_GROUPS: &[&[&dyn metriken::group::SlotMetadata]] = &[&[
+    &BLOCKIO_READ_ERR_IO,
+    &BLOCKIO_READ_ERR_TIMEOUT,
+    &BLOCKIO_READ_ERR_NOSPC,
+    &BLOCKIO_READ_ERR_TARGET,
+    &BLOCKIO_READ_ERR_PROTECTION,
+    &BLOCKIO_READ_ERR_UNSUPPORTED,
+    &BLOCKIO_READ_ERR_OTHER,
+    &BLOCKIO_WRITE_ERR_IO,
+    &BLOCKIO_WRITE_ERR_TIMEOUT,
+    &BLOCKIO_WRITE_ERR_NOSPC,
+    &BLOCKIO_WRITE_ERR_TARGET,
+    &BLOCKIO_WRITE_ERR_PROTECTION,
+    &BLOCKIO_WRITE_ERR_UNSUPPORTED,
+    &BLOCKIO_WRITE_ERR_OTHER,
+    &BLOCKIO_FLUSH_ERR_IO,
+    &BLOCKIO_FLUSH_ERR_TIMEOUT,
+    &BLOCKIO_FLUSH_ERR_NOSPC,
+    &BLOCKIO_FLUSH_ERR_TARGET,
+    &BLOCKIO_FLUSH_ERR_PROTECTION,
+    &BLOCKIO_FLUSH_ERR_UNSUPPORTED,
+    &BLOCKIO_FLUSH_ERR_OTHER,
+    &BLOCKIO_DISCARD_ERR_IO,
+    &BLOCKIO_DISCARD_ERR_TIMEOUT,
+    &BLOCKIO_DISCARD_ERR_NOSPC,
+    &BLOCKIO_DISCARD_ERR_TARGET,
+    &BLOCKIO_DISCARD_ERR_PROTECTION,
+    &BLOCKIO_DISCARD_ERR_UNSUPPORTED,
+    &BLOCKIO_DISCARD_ERR_OTHER,
+]];
+
+static REQUEUES_IDENTITY: metriken::group::SlotIdentity =
+    metriken::group::SlotIdentity::grouped(REQUEUES_IDENTITY_GROUPS);
+
+static REQUEUES_IDENTITY_GROUPS: &[&[&dyn metriken::group::SlotMetadata]] = &[&[
+    &BLOCKIO_READ_REQUEUE,
+    &BLOCKIO_WRITE_REQUEUE,
+    &BLOCKIO_FLUSH_REQUEUE,
+    &BLOCKIO_DISCARD_REQUEUE,
+]];
 
 fn init(config: Arc<Config>) -> SamplerResult {
     if !config.enabled(NAME) {
@@ -62,7 +123,8 @@ fn init(config: Arc<Config>) -> SamplerResult {
         }
     }
 
-    let counters = vec![
+    // counters[(cpu * MAX_BLOCK_DEVICES + slot) * 8 + counter]
+    let counters: Vec<&'static metriken::CounterGroup> = vec![
         &BLOCKIO_READ_OPS,
         &BLOCKIO_WRITE_OPS,
         &BLOCKIO_FLUSH_OPS,
@@ -74,11 +136,11 @@ fn init(config: Arc<Config>) -> SamplerResult {
     ];
 
     // Order MUST match the BPF layout:
-    // errors[cpu * 32 + op * 7 + cls]
+    // errors[(cpu * MAX_BLOCK_DEVICES + slot) * 32 + op * 7 + cls]
     //   op:  0=read, 1=write, 2=flush, 3=discard
     //   cls: 0=io, 1=timeout, 2=nospc, 3=target, 4=protection,
     //        5=unsupported, 6=other
-    let errors = vec![
+    let errors: Vec<&'static metriken::CounterGroup> = vec![
         // op = read
         &BLOCKIO_READ_ERR_IO,
         &BLOCKIO_READ_ERR_TIMEOUT,
@@ -113,8 +175,8 @@ fn init(config: Arc<Config>) -> SamplerResult {
         &BLOCKIO_DISCARD_ERR_OTHER,
     ];
 
-    // requeues[cpu * 8 + op]
-    let requeues = vec![
+    // requeues[(cpu * MAX_BLOCK_DEVICES + slot) * 8 + op]
+    let requeues: Vec<&'static metriken::CounterGroup> = vec![
         &BLOCKIO_READ_REQUEUE,
         &BLOCKIO_WRITE_REQUEUE,
         &BLOCKIO_FLUSH_REQUEUE,
@@ -159,6 +221,7 @@ fn init(config: Arc<Config>) -> SamplerResult {
         let mut skip: Vec<&mut libbpf_rs::OpenMapMut<'_>> = Vec::new();
         if !requests {
             skip.extend([
+                &mut maps.bdev_slots,
                 &mut maps.counters,
                 &mut maps.errors,
                 &mut maps.requeues,
@@ -193,9 +256,29 @@ fn init(config: Arc<Config>) -> SamplerResult {
 
     if requests {
         builder = builder
-            .counters("counters", counters, &COUNTERS_ACQ)
-            .counters("errors", errors, &ERRORS_ACQ)
-            .counters("requeues", requeues, &REQUEUES_ACQ)
+            // Per disk: each map's banks are per (CPU, block device slot),
+            // the slot looked up in `bdev_slots` from the request's disk.
+            .block_device_counters(
+                "counters",
+                "bdev_slots",
+                counters,
+                &COUNTERS_ACQ,
+                &COUNTERS_IDENTITY,
+            )
+            .block_device_counters(
+                "errors",
+                "bdev_slots",
+                errors,
+                &ERRORS_ACQ,
+                &ERRORS_IDENTITY,
+            )
+            .block_device_counters(
+                "requeues",
+                "bdev_slots",
+                requeues,
+                &REQUEUES_ACQ,
+                &REQUEUES_IDENTITY,
+            )
             // All 4 op-class size histograms share ONE group — see stats.rs's
             // `SIZES_ACQ` doc comment.
             .histogram("read_size", &BLOCKIO_READ_SIZE, &SIZES_ACQ)
@@ -284,6 +367,7 @@ static SAMPLER_ENTRY: crate::agent::samplers::SamplerEntry = crate::agent::sampl
 impl SkelExt for ModSkel<'_> {
     fn map(&self, name: &str) -> &libbpf_rs::Map<'_> {
         match name {
+            "bdev_slots" => &self.maps.bdev_slots,
             "counters" => &self.maps.counters,
             "errors" => &self.maps.errors,
             "requeues" => &self.maps.requeues,
