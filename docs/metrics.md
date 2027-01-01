@@ -1060,8 +1060,8 @@ of a `do_split` or, from `ext4_dx_add_entry`, for a new index block: a full
 index node split in two, or a full root moved down a level (`kind="index"`).
 Leaf splits track entries added whatever the layout: one directory of a
 million files and a thousand directories of a thousand each split about as
-many leaves. Index splits start only once one directory has hundreds of leaf
-blocks (tens of thousands of entries, depending on name length), so a rate
+many leaves. Index splits start once a directory has about 500 leaf blocks:
+about 50,000 entries with 20-byte names, fewer with longer ones. So a rate
 above zero says some directory's index is growing, and it is the one that
 separates a single huge directory from a wide tree. The splits that start are
 counted, including any that then fail for want of space. Both functions are
@@ -1069,8 +1069,8 @@ static, so whether they can be attached to depends on the compiler keeping
 them out of line; both were in BTF in every distribution kernel checked (Debian
 6.12 amd64 and arm64, 6.18 and 7.3; Ubuntu 6.8 and 7.0; Amazon Linux 2023
 6.12 and 6.18). Where either is not, or `fentry` cannot attach (aarch64 before
-6.4, no module BTF), the two programs are not loaded, `ext4_dir_splits` reads
-0, and `rezolus status` names them.
+6.4, no module BTF), the two programs are not loaded, `ext4_dir_splits` is
+absent, and `rezolus status` names them.
 
 | Metric | Description | Metadata |
 |--------|-------------|----------|
@@ -1109,14 +1109,14 @@ does not exist is a successful lookup, not an error), `create` for a new
 regular file (open with `O_CREAT` of a name that does not exist, or `mknod`
 of a regular file), and `mkdir`. A file made by `O_TMPFILE`, `mknod` of a
 device, FIFO or socket, `symlink` or `link` is not counted as a create.
-Creating a file runs a lookup first (the negative one that finds the name
-free) and then the create, so both count it. Lookup is the one operation here
+Creating a file whose name is not in the dentry cache runs a lookup first
+(the one that finds the name free) and then the create, so both count it. Lookup is the one operation here
 whose rate follows the dentry cache rather than the application: on a tree
 larger than the cache it runs on most opens and `stat`s. It costs what the
 other operations do per call (the same two programs' shape: 31 instructions
 at entry, 88 at exit with `cgroup_attribution` off), and it can be left out
 with `lookup = false` in the sampler's section, which leaves its programs
-unloaded and its series at 0.
+unloaded and its series absent.
 
 **Opt-in.** Both probes of a pair run on the request path once per call, so
 this is the most expensive of the ext4 samplers: measured at +4,070
@@ -1160,7 +1160,7 @@ function's signature from BTF and loads only an exit program written for it:
 `ext4_mkdir` with four, returning `int` (through 6.14) or a dentry pointer
 (6.15 on). If fentry cannot attach to one of the functions (not in BTF, or
 aarch64 before 6.4) or its signature is none of these, that operation's
-histogram stays empty and its counters read 0 while the rest run, and
+series are absent (for write, `ext4_write_bytes` too) while the rest run, and
 `rezolus status` shows the sampler unsupported and names the operation.
 
 | Metric | Description | Metadata |

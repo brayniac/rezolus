@@ -270,7 +270,7 @@ pub static EXT4_DIR_SPLITS_LEAF: CounterGroup = CounterGroup::new(MAX_FILESYSTEM
 
 #[metric(
     name = "ext4_dir_splits",
-    description = "Index blocks added to hash-indexed directories (ext4_append from ext4_dx_add_entry): a full index node split in two, or a full root moved down a level. Only a directory of hundreds of leaf blocks, tens of thousands of entries, has a full index node, so this counts the growth of very large directories",
+    description = "Index blocks added to hash-indexed directories (ext4_append from ext4_dx_add_entry): a full index node split in two, or a full root moved down a level. Index splits start once a directory has about 500 leaf blocks: about 50,000 entries with 20-byte names, fewer with longer ones, so this counts the growth of very large directories",
     metadata = { unit = "operations", kind = "index", acq_group = "ext4_alloc_counters" }
 )]
 pub static EXT4_DIR_SPLITS_INDEX: CounterGroup = CounterGroup::new(MAX_FILESYSTEMS);

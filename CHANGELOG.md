@@ -39,14 +39,17 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   not `O_TMPFILE`, `symlink` or `link`) and `mkdir`. The sampler was already
   opt-in; lookup runs on every dentry-cache miss, about 1.0 µs each by
   estimate, and `lookup = false` in `[samplers.ext4_ops]` leaves it out.
-  The ext4 dashboard's Operations group draws the three. (#1534)
+  An operation that is off, or that the kernel cannot attach to (write and
+  rename included), now has no series, where write and rename read 0
+  before. The ext4 dashboard's Operations group draws the three. (#1534)
 - `ext4_alloc` counts blocks added to hash-indexed directories,
   `ext4_dir_splits{kind="leaf"}` for a full leaf block split in two and
   `{kind="index"}` for a new index block (a full index node split, or a
-  level added), per filesystem. Only a directory of tens of thousands of
-  entries has index splits. The ext4 dashboard draws them in a Directory
+  level added), per filesystem. Index splits start once a directory has
+  about 500 leaf blocks: about 50,000 entries with 20-byte names, fewer with
+  longer ones. The ext4 dashboard draws them in a Directory
   Index group. Where `do_split` or `ext4_append` cannot be attached (not in
-  BTF, or aarch64 before 6.4), both read 0 and `rezolus status` names them.
+  BTF, or aarch64 before 6.4), both are absent and `rezolus status` names them.
   (#1534)
 - The viewer's expanded chart of a host-wide counter that is also recorded per
   cgroup (CPU usage, runqueue wait, uninterruptible wait, context switches,

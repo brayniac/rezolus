@@ -7,6 +7,10 @@
 //! * `ext4_trim_extent`, `ext4_discard_preallocations`
 //! * `ext4_load_inode`, `ext4_read_block_bitmap_load`, `ext4_load_inode_bitmap`
 //!   — synchronous metadata reads on the calling thread
+//! * `fentry` on `do_split` and `ext4_append` (static functions in
+//!   fs/ext4/namei.c) — htree directory splits: a leaf block split in two, or
+//!   an index block added; loaded together where BTF shows both out of line
+//!   with the arguments the programs read, else both left out
 //!
 //! And produces these stats:
 //! * `ext4_allocation_size`, `ext4_allocations`, `ext4_allocation_blocks{kind}`,
@@ -17,6 +21,8 @@
 //! * `ext4_trimmed_blocks`, `ext4_preallocation_discards`,
 //!   `ext4_preallocation_discarded_blocks`
 //! * `ext4_inode_loads`, `ext4_bitmap_loads{kind}`
+//! * `ext4_dir_splits{kind}` — `leaf` or `index`; absent where the split
+//!   programs are not loaded
 //!
 //! Counters are per filesystem, exactly as `ext4_journal`'s: one slot per
 //! mounted ext4 filesystem labeled `mount`, `fstype`, `devnum` and
@@ -219,6 +225,12 @@ static COUNTERS: &[&CounterGroup] = &[
     &EXT4_DIR_SPLITS_INDEX,
 ];
 
+/// How many of `COUNTERS` are published where the directory-split programs
+/// are unavailable: every counter but the split pair, which is last, so its
+/// series are absent rather than 0. The bank stays as wide as mod.bpf.c
+/// lays it out, since both counts round up to the same whole cachelines.
+const COUNTERS_WITHOUT_SPLITS: usize = 22;
+
 /// Kernel modules this sampler needs loaded; see `samplers::deferred`.
 const MODULES: &[&str] = &["ext4"];
 
@@ -234,8 +246,6 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
     if !config.enabled(NAME) {
         return Ok(None);
     }
-
-    let counters = COUNTERS.to_vec();
 
     // Per hook, keep the tp_btf twin only when the kernel's BTF (vmlinux or a
     // module's) carries that tracepoint; otherwise the raw_tp twin. See
@@ -264,12 +274,15 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
         })
         .collect();
     let (split_required, split_unavailable) = select_split_programs(&arities);
-    if !split_unavailable.is_empty() {
+    let counters = if split_unavailable.is_empty() {
+        COUNTERS.to_vec()
+    } else {
         info!(
             "{NAME}: fentry cannot attach to do_split and ext4_append as the programs expect \
-             ({arities:?}); ext4_dir_splits reads 0"
+             ({arities:?}); ext4_dir_splits is absent"
         );
-    }
+        COUNTERS[..COUNTERS_WITHOUT_SPLITS].to_vec()
+    };
     required.extend(split_required);
 
     let bpf = BpfBuilder::new(
@@ -379,6 +392,30 @@ mod tests {
                 "{arities:?}"
             );
         }
+    }
+
+    /// Leaving the split pair out drops exactly the last two counters, and
+    /// the bank the refresh reads keeps the width mod.bpf.c writes.
+    #[test]
+    fn counters_without_splits_keep_the_bank_width() {
+        assert_eq!(COUNTERS_WITHOUT_SPLITS, COUNTERS.len() - 2);
+        let at = |i: usize| COUNTERS[i] as *const CounterGroup as *const ();
+        let splits = [
+            &EXT4_DIR_SPLITS_LEAF as *const CounterGroup as *const (),
+            &EXT4_DIR_SPLITS_INDEX as *const CounterGroup as *const (),
+        ];
+        assert!((0..COUNTERS_WITHOUT_SPLITS).all(|i| !splits.contains(&at(i))));
+        // CounterMap rounds a bank up to whole 64-byte cachelines of u64s.
+        let bank = |n: usize| n.div_ceil(8) * 8;
+        let width: usize = include_str!("mod.bpf.c")
+            .lines()
+            .find_map(|l| l.strip_prefix("#define COUNTER_GROUP_WIDTH "))
+            .expect("COUNTER_GROUP_WIDTH defined")
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(bank(COUNTERS_WITHOUT_SPLITS), width);
+        assert_eq!(bank(COUNTERS.len()), width);
     }
 
     /// The counter vec ends with the two split kinds, at the indices

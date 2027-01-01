@@ -7,8 +7,8 @@
 // Design: docs/journal/2026-09-28-ext4-sampler.md (phase 2) and
 // docs/journal/2026-09-28-filesystem-telemetry-gaps.md (C2, C3).
 //
-// Every hook is a tracepoint with a tp_btf twin and a raw_tp twin sharing one
-// handler; mod.rs disables the unused twin per hook on
+// Every hook but the two directory-split ones is a tracepoint with a tp_btf
+// twin and a raw_tp twin sharing one handler; mod.rs disables the unused twin per hook on
 // kernel_btf_has_tracepoints (module BTF included: ext4 is a module on most
 // x86_64 distribution kernels).
 
@@ -350,7 +350,10 @@ int BPF_PROG(ext4_load_inode_bitmap_raw, struct super_block* sb, unsigned long g
 // this thread, and an index split otherwise. do_split records the directory
 // under the thread id here and its append takes the record back; nothing
 // runs between the two that could append elsewhere. LRU, so a record whose
-// append was never seen cannot fill the map.
+// append was never seen cannot fill the map. A hash rather than an array
+// indexed by pid (principle 5): it is written once per leaf split, not on a
+// hot path, and a per-pid array would cost 32 MiB (PID_MAX_LIMIT, 4,194,304
+// on 64-bit, times 8 bytes) for records that live for a few instructions.
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 1024);

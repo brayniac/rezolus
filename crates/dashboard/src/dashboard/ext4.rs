@@ -150,8 +150,9 @@ fn directory_index(view: &mut View) {
         "Blocks added to hash-indexed directories. A leaf split moves half a full block of \
          entries to a new block; its rate tracks entries added, however the files are spread \
          over directories. An index split adds an index block (a full index node split, or a \
-         full root moved down a level), which only a directory of tens of thousands of entries \
-         reaches: a rate above zero says some directory is large enough for its index to grow.",
+         full root moved down a level). Index splits start once a directory has about 500 leaf \
+         blocks: about 50,000 entries with 20-byte names, fewer with longer ones. A rate above \
+         zero says some directory is large enough for its index to grow.",
     );
     splits.plot_promql(
         Plot::counter("Leaf Splits", "dir-splits-leaf", Unit::Count),

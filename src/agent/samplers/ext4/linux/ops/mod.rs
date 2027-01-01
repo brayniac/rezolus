@@ -48,8 +48,9 @@
 //! 6.14) or `struct dentry *` (6.15 on), one exit program each. Where fentry
 //! cannot attach to a function (`kernel_can_fentry`: not in BTF, or aarch64
 //! before 6.4) or its signature is none of these, that operation's programs
-//! are not loaded and are listed in the sampler's status as unsupported:
-//! its histogram stays empty and its counters read 0, not absent. See
+//! are not loaded and are listed in the sampler's status as unsupported,
+//! and its series (and, for write, `ext4_write_bytes`) are absent, as they
+//! are with `lookup = false`. See
 //! docs/journal/2026-09-28-filesystem-telemetry-gaps.md (C5, C6) and
 //! docs/journal/2026-12-31-ext4-directory-operations.md.
 
@@ -136,7 +137,8 @@ static CGROUP_IDENTITY_GROUPS: &[&[&dyn metriken::group::SlotMetadata]] = &[&[
 /// per-filesystem counter runs and the program's per-operation slots.
 struct Op {
     /// The `op` label; the tests check each metric in the row carries it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The programs of the op are required under the capability
+    /// "<name> latency", which is how `measured` finds it.
     name: &'static str,
     ops: &'static CounterGroup,
     time: &'static CounterGroup,
@@ -237,16 +239,51 @@ static OPS: &[Op] = &[
     },
 ];
 
+/// How many per-filesystem counters the bank holds: three runs of the
+/// operations and write bytes (`C_WRITE_BYTES + 1` in mod.bpf.c).
+const COUNTER_COUNT: usize = 22;
+
+/// Stand-ins for the counters of an operation whose programs are not loaded,
+/// one per bank position. They are not registered metrics, so the series of
+/// that operation are absent rather than 0, and the bank keeps its layout.
+static UNPUBLISHED: [CounterGroup; COUNTER_COUNT] =
+    [const { CounterGroup::new(MAX_FILESYSTEMS) }; COUNTER_COUNT];
+
 /// The per-filesystem counters in the order of the C_* indices in
 /// mod.bpf.c: the calls of each operation, then the time of each, then the
-/// errors of each, then write bytes.
-fn counters() -> Vec<&'static CounterGroup> {
-    OPS.iter()
-        .map(|op| op.ops)
-        .chain(OPS.iter().map(|op| op.time))
-        .chain(OPS.iter().map(|op| op.errors))
-        .chain([&EXT4_WRITE_BYTES])
+/// errors of each, then write bytes (the write operation's). The counters of
+/// an operation `measured` rejects are `UNPUBLISHED` stand-ins.
+fn counters(measured: impl Fn(usize) -> bool) -> Vec<&'static CounterGroup> {
+    let write = OPS
+        .iter()
+        .position(|op| op.name == "write")
+        .expect("write is an operation");
+    let run = |field: fn(&Op) -> &'static CounterGroup| {
+        OPS.iter().enumerate().map(move |(i, op)| (i, field(op)))
+    };
+    run(|op| op.ops)
+        .chain(run(|op| op.time))
+        .chain(run(|op| op.errors))
+        .chain([(write, &EXT4_WRITE_BYTES)])
+        .enumerate()
+        .map(|(position, (op, counter))| {
+            if measured(op) {
+                counter
+            } else {
+                &UNPUBLISHED[position]
+            }
+        })
         .collect()
+}
+
+/// Whether the programs of `OPS[op]` are loaded: required, rather than
+/// disabled by the config or unavailable on this kernel.
+fn measured(selection: &crate::agent::bpf::ProgramSelection, op: usize) -> bool {
+    let capability = format!("{} latency", OPS[op].name);
+    selection
+        .required
+        .iter()
+        .any(|(_, required)| *required == capability)
 }
 
 fn handle_cgroup_info(data: &[u8]) -> i32 {
@@ -460,12 +497,13 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
     let selection = select_programs(kernel, lookup);
     for (program, _, reason) in &selection.unavailable {
         if program.ends_with("_fentry") {
-            info!("{NAME}: {reason} ({kernel:?}); its series read 0");
+            info!("{NAME}: {reason} ({kernel:?}); its series are absent");
         }
     }
     if !lookup {
-        info!("{NAME}: lookup is off in the config; the lookup series read 0");
+        info!("{NAME}: lookup is off in the config; the lookup series are absent");
     }
+    let measured: Vec<bool> = (0..OPS.len()).map(|op| measured(&selection, op)).collect();
 
     let cgroup_attribution = config.cgroup_attribution(NAME);
 
@@ -483,7 +521,7 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
     .filesystem_counters(
         "counters",
         "fs_slots",
-        counters(),
+        counters(|op| measured[op]),
         &COUNTERS_ACQ,
         &FS_IDENTITY,
     )
@@ -528,12 +566,14 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
 
     // The latencies share ONE group: like entities of one family,
     // distinguished by `op` — see stats.rs.
-    for op in OPS {
+    // An operation whose programs are not loaded registers none of its
+    // series, so they are absent.
+    for (op, _) in OPS.iter().zip(&measured).filter(|(_, m)| **m) {
         builder = builder.histogram(op.latency_map, op.latency, &LATENCIES_ACQ);
     }
 
     if cgroup_attribution {
-        for op in OPS {
+        for (op, _) in OPS.iter().zip(&measured).filter(|(_, m)| **m) {
             builder = builder
                 .cgroup_counters(
                     op.cgroup_ops_map,
@@ -808,6 +848,176 @@ mod tests {
         }
     }
 
+    /// An operation is measured exactly when its programs are required, and
+    /// the bank puts stand-ins at the positions of one that is not: its
+    /// calls, time and errors (and write bytes, for write), nothing else.
+    #[test]
+    fn unmeasured_ops_are_left_out_of_the_bank() {
+        let index = |name: &str| OPS.iter().position(|op| op.name == name).unwrap();
+        let all = counters(|_| true);
+
+        let s = select_programs(full(), true);
+        assert!((0..OPS.len()).all(|op| measured(&s, op)));
+
+        for (kernel, lookup, off) in [
+            (full(), false, "lookup"),
+            (
+                Signatures {
+                    create: None,
+                    ..full()
+                },
+                true,
+                "create",
+            ),
+            (
+                Signatures {
+                    write_iter: false,
+                    ..full()
+                },
+                true,
+                "write",
+            ),
+        ] {
+            let s = select_programs(kernel, lookup);
+            let off = index(off);
+            for op in 0..OPS.len() {
+                assert_eq!(measured(&s, op), op != off, "{}", OPS[op].name);
+            }
+            let some = counters(|op| measured(&s, op));
+            assert_eq!(some.len(), COUNTER_COUNT);
+            let mut left_out = vec![off, OPS.len() + off, 2 * OPS.len() + off];
+            if OPS[off].name == "write" {
+                left_out.push(3 * OPS.len());
+            }
+            for position in 0..COUNTER_COUNT {
+                if left_out.contains(&position) {
+                    assert!(std::ptr::eq(some[position], &UNPUBLISHED[position]));
+                } else {
+                    assert!(std::ptr::eq(some[position], all[position]), "{position}");
+                }
+            }
+        }
+    }
+
+    /// Each program's body in mod.bpf.c, by program name: the text from its
+    /// `BPF_PROG(<name>,` to the closing brace at the start of a line.
+    fn bpf_programs() -> Vec<(String, String)> {
+        let source = include_str!("mod.bpf.c");
+        source
+            .split("int BPF_PROG(")
+            .skip(1)
+            .map(|rest| {
+                let name = rest.split(',').next().unwrap().trim().to_string();
+                let body = rest.split("\n}").next().unwrap().to_string();
+                (name, body)
+            })
+            .collect()
+    }
+
+    /// The operation each program's name says it times, by the function it
+    /// is attached to.
+    fn op_of_program(program: &str) -> &'static str {
+        [
+            ("ext4_sync_file_", "fsync"),
+            ("ext4_unlink_", "unlink"),
+            ("ext4_file_write_iter_", "write"),
+            ("ext4_rename2_", "rename"),
+            ("ext4_lookup_", "lookup"),
+            ("ext4_create_", "create"),
+            ("ext4_mkdir_", "mkdir"),
+        ]
+        .iter()
+        .find(|(prefix, _)| program.starts_with(prefix))
+        .map(|(_, op)| *op)
+        .unwrap_or_else(|| panic!("{program} times no known operation"))
+    }
+
+    /// Every entry program opens, and every exit program closes, its own
+    /// operation: an exit program passing another `OP_*` to `op_end` would
+    /// leave its own start stamp set and close another operation's.
+    #[test]
+    fn each_program_opens_or_closes_its_own_op() {
+        let programs = bpf_programs();
+        assert_eq!(programs.len(), 16);
+        for (program, body) in &programs {
+            let op = format!("OP_{}", op_of_program(program).to_uppercase());
+            let call = if program.ends_with("_enter") || program.ends_with("_fentry") {
+                "op_begin("
+            } else {
+                "op_end("
+            };
+            let calls: Vec<&str> = body
+                .match_indices(call)
+                .map(|(i, _)| body[i + call.len()..].split(',').next().unwrap().trim())
+                .collect();
+            assert_eq!(calls, [op.as_str()], "{program}");
+            let other = if call == "op_begin(" {
+                "op_end("
+            } else {
+                "op_begin("
+            };
+            assert!(!body.contains(other), "{program}");
+        }
+    }
+
+    /// The body of the first `switch (op)` in the C function `function`,
+    /// split at each `case`: (the case's `OP_*`, the statements under it).
+    fn switch_cases(function: &str) -> Vec<(String, String)> {
+        let source = include_str!("mod.bpf.c");
+        let start = source
+            .find(&format!("static __always_inline void {function}("))
+            .unwrap_or_else(|| panic!("mod.bpf.c has no {function}"));
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").unwrap()];
+        let switch = &body[body.find("switch (op) {").expect("a switch on op")..];
+        switch
+            .split("case ")
+            .skip(1)
+            .map(|case| {
+                let (label, rest) = case.split_once(':').unwrap();
+                let rest = rest.split("break;").next().unwrap();
+                (label.trim().to_string(), rest.to_string())
+            })
+            .collect()
+    }
+
+    /// Each operation's latency goes into its own histogram, and its
+    /// per-cgroup calls and time into its own maps: a case writing another
+    /// operation's map fails here.
+    #[test]
+    fn each_op_writes_its_own_maps() {
+        let histograms = switch_cases("op_end");
+        let cgroups = switch_cases("cgroup_account");
+        assert_eq!(histograms.len(), OPS.len());
+        assert_eq!(cgroups.len(), OPS.len());
+        for op in OPS {
+            let label = format!("OP_{}", op.name.to_uppercase());
+            let (_, histogram) = histograms
+                .iter()
+                .find(|(l, _)| *l == label)
+                .unwrap_or_else(|| panic!("op_end has no case {label}"));
+            let maps: Vec<&str> = histogram
+                .match_indices('&')
+                .map(|(i, _)| histogram[i + 1..].split(',').next().unwrap())
+                .collect();
+            assert_eq!(maps, [op.latency_map], "op_end {label}");
+
+            let (_, cgroup) = cgroups
+                .iter()
+                .find(|(l, _)| *l == label)
+                .unwrap_or_else(|| panic!("cgroup_account has no case {label}"));
+            let maps: Vec<&str> = cgroup
+                .match_indices('&')
+                .map(|(i, _)| cgroup[i + 1..].split(',').next().unwrap())
+                .collect();
+            assert_eq!(
+                maps,
+                [op.cgroup_ops_map, op.cgroup_time_map],
+                "cgroup_account {label}"
+            );
+        }
+    }
+
     /// No program is both required and unavailable, and the tracepoint pairs
     /// are always required.
     #[test]
@@ -858,8 +1068,9 @@ mod tests {
 
         // C_OPS, C_TIME, C_ERRORS: one run of OP_COUNT each, then write
         // bytes, as `counters()` lays them out.
-        let counters = counters();
+        let counters = counters(|_| true);
         assert_eq!(counters.len(), 3 * OPS.len() + 1);
+        assert_eq!(counters.len(), COUNTER_COUNT);
         for (i, op) in OPS.iter().enumerate() {
             assert!(std::ptr::eq(counters[i], op.ops), "{} calls", op.name);
             assert!(
@@ -938,10 +1149,10 @@ mod tests {
                 )
             })
         };
-        for counter in counters() {
+        for counter in counters(|_| true) {
             assert!(listed(FS_IDENTITY_GROUPS, counter));
         }
-        assert_eq!(FS_IDENTITY_GROUPS[0].len(), counters().len());
+        assert_eq!(FS_IDENTITY_GROUPS[0].len(), COUNTER_COUNT);
         for op in OPS {
             assert!(listed(CGROUP_IDENTITY_GROUPS, op.cgroup_ops), "{}", op.name);
             assert!(

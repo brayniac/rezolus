@@ -142,16 +142,30 @@ lookup should cost about 0.73 µs of program time (339 + 651 - 265 ns) plus
 about 0.3 µs of trampoline, some 1.0 µs, with `cgroup_attribution` off. This
 is an inference from the rename measurement, not a measurement.
 
+Map memory, allocated by the kernel when the sampler loads, whether or not
+`lookup` is on (every exit program's `op_end` names every operation's maps,
+so none can be left out of the object). The `ext4_ops` counter map grows
+from 8 to 12 MiB: its per-filesystem bank goes from 16 to 24 counters (22
+used), times `MAX_CPUS` (1024) times `MAX_FILESYSTEMS` (64) times 8 bytes.
+The three new latency histograms are about 3.9 MiB each (496 buckets times
+1024 slices times 8 bytes), 11.6 MiB together. With `cgroup_attribution` on,
+the six new per-cgroup maps add 3 MiB (4096 cgroups times 16 shards times 8
+bytes each). `ext4_alloc`'s bank already had room for the two split
+counters (22 of 24 used before), so it stays 12 MiB; the split record map
+holds at most 1024 entries of 12 bytes.
+
 Because lookups follow dentry-cache misses rather than the application's
 call rate, they are the one operation whose rate can be far above the
 others (every `stat` and `open` of a cold name). Hence the `lookup` part:
-`lookup = false` in `[samplers.ext4_ops]` leaves both programs unloaded.
+`lookup = false` in `[samplers.ext4_ops]` leaves both programs unloaded and
+the lookup series absent.
 
 ## Test to run (acceptance of #1534)
 
 Not run here. One guest, the agent with `ext4_alloc` and `ext4_ops`
-(`lookup` on) enabled, recording at 1 s, a fresh ext4 filesystem (4 KiB
-blocks, `dir_index`, `large_dir` so the one directory can pass two levels):
+(`lookup` on) enabled, recording at 1 s, and for each arm a fresh ext4
+filesystem (4 KiB blocks, `dir_index`), so that the arm's splits are the
+increase of that mount's `ext4_dir_splits`:
 
 1. **One directory:** create N = 5,000,000 empty files with 20-byte names in
    one directory, then `stat` every one with the dentry cache dropped
@@ -159,14 +173,27 @@ blocks, `dir_index`, `large_dir` so the one directory can pass two levels):
 2. **Wide tree:** a fresh filesystem, the same N over 5,000 directories of
    1,000 files, same `stat` pass.
 
-Prediction: leaf splits about equal in both (about N over the entries a half
-full leaf holds, tens of thousands); index splits some tens to a few hundred
-in the one directory and 0 in the wide tree (a 1,000-entry directory is
-about 10 to 20 leaves, far below one full index node of about 500 entries); lookup
-latency higher in the one directory. The wide-tree index count above 0, or
-the one-directory count at 0, refutes the design. Expected host time: about
-15 minutes per arm for creation at a few tens of thousands of creates per
-second on NVMe, plus the `stat` pass, so about 45 minutes with setup on one
-host. The measured cost per lookup comes from the same run
-(`kernel.bpf_stats_enabled=1`, run time over run count of
+Prediction, from a simulation of the htree insert path with these names:
+the one directory about 49,550 leaf splits and 128 index splits; the wide
+tree about 38,300 leaf splits and 0 index splits (a 1,000-entry directory is
+8 to 11 leaves, far below a full root of about 500 entries; its parent of
+5,000 entries is a few dozen leaves). Lookup latency higher in the one
+directory. 5,000,000 entries need two index levels only (a root of about 500
+nodes of about 500 leaves holds far more than 50,000 leaves), so the third
+level `large_dir` allows is not tested, and `large_dir` is not needed.
+
+Exact check, which catches double counting as the rate comparison cannot:
+every block an indexed directory has beyond its first two came from one
+counted split (`make_indexed_dir` appends the second block before the index
+flag is set, then its `do_split` counts one leaf and appends the third; each
+later `do_split` or index split appends one block). So for each directory
+`lsattr -d` shows with the `I` (indexed) flag, leaf plus index splits =
+`st_size`/4096 - 2; summed over all of an arm's indexed directories (the
+parent included; `lost+found` is not indexed), the sum must equal the arm's
+leaf plus index increase exactly. The wide-tree index count above 0, the
+one-directory count at 0, or the exact check off by any amount refutes the
+design. Expected host time: about 15 minutes per arm for creation at a few
+tens of thousands of creates per second on NVMe, plus the `stat` pass, so
+about 45 minutes with setup on one host. The measured cost per lookup comes
+from the same run (`kernel.bpf_stats_enabled=1`, run time over run count of
 `ext4_lookup_fentry` and `_fexit`).
