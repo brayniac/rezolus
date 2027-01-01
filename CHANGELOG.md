@@ -32,6 +32,22 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
 
 ### Added
 
+- `ext4_ops` times three directory operations in `ext4_ops{op=}`,
+  `ext4_op_time`, `ext4_op_errors`, `ext4_op_latency` and the per-cgroup
+  series: `lookup` (a name not in the dentry cache, found or not), `create`
+  (a new regular file: `open` with `O_CREAT`, or `mknod` of a regular file;
+  not `O_TMPFILE`, `symlink` or `link`) and `mkdir`. The sampler was already
+  opt-in; lookup runs on every dentry-cache miss, about 0.9 µs each by
+  estimate, and `lookup = false` in `[samplers.ext4_ops]` leaves it out.
+  The ext4 dashboard's Operations group draws the three. (#1534)
+- `ext4_alloc` counts blocks added to hash-indexed directories,
+  `ext4_dir_splits{kind="leaf"}` for a full leaf block split in two and
+  `{kind="index"}` for a new index block (a full index node split, or a
+  level added), per filesystem. Only a directory of tens of thousands of
+  entries has index splits. The ext4 dashboard draws them in a Directory
+  Index group. Where `do_split` or `ext4_append` cannot be attached (not in
+  BTF, or aarch64 before 6.4), both read 0 and `rezolus status` names them.
+  (#1534)
 - The viewer's expanded chart of a host-wide counter that is also recorded per
   cgroup (CPU usage, runqueue wait, uninterruptible wait, context switches,
   migrations in one direction, syscalls, cycles, instructions, page cache
