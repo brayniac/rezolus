@@ -40,8 +40,10 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   faithful chart, and one nothing could be judged from, has none. A page asks
   once for all of its charts (`POST /api/v1/fidelity_batch` on the server),
   with what each chart was fetched with, and once more after a zoom, a step
-  change, a node or GPU change, or a switch of the histogram heatmap; a
-  selector several charts read is read once. While the heatmap is on,
+  change, a node or GPU change, or a switch of the histogram heatmap, or when
+  it is entered after the window changed on another page; a selector several
+  charts read is read once. The server stops judging a page whose request
+  was abandoned (the page left) at the next chart. While the heatmap is on,
   histogram charts have no marker, since the expanded chart opens in
   percentile mode. Not shown in a comparison, for a live agent or a recording
   still being written, or on the cgroups page.
@@ -640,9 +642,23 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   link and the same page reached from another were fetched at different
   resolutions (at a 1100 px window, 138 and 218 points a chart), and so was
   the expanded chart beside the dashboard. It is now computed from the
-  window's width: the width of a half-width chart. At 1440 px a chart opened
-  by a link now fetches 148 points instead of 180; at 1100 px, 218 instead
-  of 138.
+  window's width: on every page the width of a half-width chart, full-width
+  charts included, and in a comparison, whose charts are all full-width, the
+  width of a full-width one. At 1440 px a chart opened by a link now fetches
+  148 points instead of 180; at 1100 px, 218 instead of 138. A page whose
+  first laid-out chart was half-width fetches as before when reached from
+  another page or zoomed; Scheduler, Syscall, XFS and Hardware Sensors, whose
+  first chart is full-width, now fetch fewer points then (148 a chart instead
+  of 300 at 1440 px). A comparison fetches 300 points a chart at 1440 px, as
+  it did when reached from another page or zoomed (it fetched 180 when opened
+  by a link). A page is not fetched again when the window is resized. Until
+  it is, a fidelity marker describes the chart as it was fetched at the
+  earlier width, and the panel its link opens may give another verdict.
+- **A page entered after a zoom on another page shows the zoomed window.** A
+  zoom, or its reset, fetched only the page shown; another page cached before
+  it kept the charts of the earlier window while the time bar showed the new
+  one. Entering such a page now fetches its charts again for the current
+  window.
 - **The per-cgroup series count the work of tasks in scheduler autogroups,
   under `name="autogroups"`.** A task whose CPU controller task group is the
   root one (in the root cgroup, or, on cgroup v2, in a cgroup with no `cpu`
