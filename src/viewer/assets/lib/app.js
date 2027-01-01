@@ -502,11 +502,20 @@ const enterCachedSection = (section, route = `/${section}`) => {
     return false;
 };
 
+// Cached section body -> the window key of a load that ran to its end
+// under that window with a query failing: that load was the entry's one
+// try, so its end does not start another (loadEnded).
+const failedWindows = new WeakMap();
+
 // A page's load ended (loadSection): the page shown is entered again, so
 // it is asked about, or fetched again when the window changed during the
-// load.
+// load. Not when the load failed for the present window: the next entry
+// tries again.
 const loadEnded = (section) => {
-    if (m.route.get() === `/${section}`) enterCachedSection(section);
+    if (m.route.get() !== `/${section}`) return;
+    const data = sectionResponseCache[section];
+    if (data && failedWindows.get(data) === currentWindowKey()) return;
+    enterCachedSection(section);
 };
 
 // A shell caches a section body it fetched itself (the server shell's
@@ -720,7 +729,10 @@ const fetchSection = async (section, { cgroupPattern = activeCgroupPattern, earl
     if (!current()) return processedData;
     const cached = cacheSectionResponse(section, processedData);
     // The page is asked about when the load ends (loadSection), if shown.
-    if (report.failed === 0 && stillWindow(token)) noteFetchedWindow(cached, token.key);
+    if (stillWindow(token) && cached && typeof cached === 'object') {
+        if (report.failed === 0) noteFetchedWindow(cached, token.key);
+        else failedWindows.set(cached, token.key);
+    }
 
     // A link range still waiting for the recording's extent: clamp it now
     // that a section is loaded and nothing initial is in flight. Only the

@@ -352,7 +352,16 @@ test('a load with a failing query is fetched again on the next entry', async () 
     const quiet = console.error;
     console.error = () => {};
     try {
+        const tried = [];
+        const spy = ViewerApi.queryRange;
+        ViewerApi.queryRange = async (query, ...rest) => {
+            if (query === 'slow_gauge') tried.push(query);
+            return spy(query, ...rest);
+        };
         await enter('/cpu');
+        await settle();
+        ViewerApi.queryRange = spy;
+        assert.equal(tried.length, 1, 'the load is the entry\'s one try');
         assert.ok(!('slow' in fetchedRanges('cpu')));
         down = false;
         await enter('/memory');
