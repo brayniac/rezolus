@@ -145,3 +145,4 @@ test('a service instance selection drops that service page\'s verdicts', async (
     assert.equal(batches.length, before + 1, 'asked again once the instance\'s charts are in');
     assert.ok(pf.get('/service/svc', 'slow'));
 });
+

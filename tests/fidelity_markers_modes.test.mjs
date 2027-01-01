@@ -62,6 +62,8 @@ test('a live agent\'s or a followed recording\'s cached page is not fetched agai
         init(config);
         await enter('/cpu');
         await enter('/memory');
+        // As the live refresh caches a poll's body (script.js): no window noted.
+        app.cacheSectionResponse('cpu', { ...app.sectionResponseCache.cpu });
         const r = ranges.length;
         await enter('/cpu');
         assert.equal(ranges.slice(r).filter((q) => q.query === 'slow_gauge').length, 0, JSON.stringify(config));

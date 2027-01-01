@@ -647,9 +647,9 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   width of a full-width one. At 1440 px a chart opened by a link now fetches
   148 points instead of 180; at 1100 px, 218 instead of 138. A page whose
   first laid-out chart was half-width fetches as before when reached from
-  another page or zoomed; Scheduler, Syscall, XFS and Hardware Sensors, whose
-  first chart is full-width, now fetch fewer points then (148 a chart instead
-  of 300 at 1440 px). A comparison fetches 300 points a chart at 1440 px, as
+  another page or zoomed; a page whose first chart is full-width (XFS,
+  Hardware Sensors, and GPU on a recording with one GPU) now fetches fewer
+  points then (148 a chart instead of 300 at 1440 px). A comparison fetches 300 points a chart at 1440 px, as
   it did when reached from another page or zoomed (it fetched 180 when opened
   by a link). A page is not fetched again when the window is resized. Until
   it is, a fidelity marker describes the chart as it was fetched at the
@@ -658,7 +658,21 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   zoom, or its reset, fetched only the page shown; another page cached before
   it kept the charts of the earlier window while the time bar showed the new
   one. Entering such a page now fetches its charts again for the current
-  window.
+  window, as it does a page whose last fetch was cut short by a window
+  change or had a query fail.
+- **A chart with no data in a zoomed window comes back when the zoom is
+  reset.** The page dropped it, and no later fetch asked about it again.
+- **The address bar names the window and selections the viewer shows.** On
+  the server viewer a click in the sidebar removed `from`/`to`, `node`,
+  `gpu`, `cgroup` and the other view keys from the address while the view
+  kept them, and on both viewers browser Back or Forward showed the address
+  an entry had when it was left. A copied address, and the expand and
+  Fidelity links, then opened another window. The address is now put right
+  on every route change.
+- **A link to a service page or chart opens it on the server viewer.** It
+  landed on Overview.
+- **A zoom made within 300 ms of pressing Reset is kept.** The reset's
+  delayed refetch undid it.
 - **The per-cgroup series count the work of tasks in scheduler autogroups,
   under `name="autogroups"`.** A task whose CPU controller task group is the
   root one (in the root cgroup, or, on cgroup v2, in a cgroup with no `cpu`

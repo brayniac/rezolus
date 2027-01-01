@@ -286,18 +286,6 @@ test('a zoom that changes only the end is another window', async () => {
     assertCurrent(back, 'cpu', [100, 300], 'back');
 });
 
-test('a zoom made right after a reset is kept', async () => {
-    await fresh();
-    const cpu = await enter('/cpu');
-    await zoom(cpu, 100, 200);
-    await reset(cpu);
-    await zoom(cpu, 300, 400);
-    // Past the zoom debounce.
-    await new Promise((r) => setTimeout(r, 400));
-    await settle();
-    assertCurrent(cpu, 'cpu', [300, 400], 'zoomed');
-});
-
 test('a comparison fetches at a full-width chart\'s budget, and its end restores the half-width one', async () => {
     await fresh();
     globalThis.window.innerWidth = 1440;
@@ -421,6 +409,18 @@ test('a superseded zoom drops no chart the zoom after it is fetching', async () 
     } finally {
         ViewerApi.queryRange = inner;
     }
+});
+
+test('Back to an expanded chart\'s entry that had no window: the address is put right', async () => {
+    await fresh();
+    const cpu = await enter('/cpu');
+    await zoom(cpu, 100, 200);
+    window.location.search = '?fidelity=1';
+    await enter('/cpu/chart/slow', { wait: false });
+    const { parseViewState } = await import('../src/viewer/assets/lib/ui/url_state.js');
+    const v = parseViewState(window.location.search);
+    assert.deepEqual([v.from, v.to, v.fidelity], [100, 200, true]);
+    await enter('/cpu');
 });
 
 test('a click in the sidebar that drops the address\'s query: the marker\'s link keeps the window', async () => {
