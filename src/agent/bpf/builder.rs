@@ -981,7 +981,7 @@ where
                     continue;
                 }
                 let declared = map.max_entries() as usize;
-                if declared % MAX_CPUS != 0 {
+                if !declared.is_multiple_of(MAX_CPUS) {
                     let msg = format!(
                         "per-device map '{map_name}' has {declared} entries, not a multiple of \
                          {MAX_CPUS} CPUs"
@@ -1218,6 +1218,8 @@ where
                     .map(|(lookup, members)| {
                         FilesystemCounters::new(
                             skel.map(lookup),
+                            <super::filesystems::Filesystems as super::slots::SlotTable>::UNKNOWN_MAP
+                                .map(|name| skel.map(name)),
                             members
                                 .into_iter()
                                 .map(|(name, counters, group, identity)| {
@@ -1234,6 +1236,8 @@ where
                     .map(|(lookup, members)| {
                         BlockDeviceCounters::new(
                             skel.map(lookup),
+                            <super::block_devices::BlockDevices as super::slots::SlotTable>::UNKNOWN_MAP
+                                .map(|name| skel.map(name)),
                             members
                                 .into_iter()
                                 .map(|(name, counters, group, identity)| {

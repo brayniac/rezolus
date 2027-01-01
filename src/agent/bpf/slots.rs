@@ -74,9 +74,7 @@ impl<T: Clone> Assignment<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotChange {
     /// The slot's device left (or the slot changes hands): delete `dev` from
-    /// the lookup map, release the slot's labels and zero its banks. Comes
-    /// before the `Occupy` of the same slot, so the banks are zeroed while no
-    /// device maps to them.
+    /// the lookup map, release the slot's labels and zero its banks.
     Vacate { slot: usize, dev: u32 },
     /// A device takes the slot: zero its banks, map the device's `dev_t` to
     /// it and label it.
@@ -87,8 +85,18 @@ pub enum SlotChange {
 
 /// The changes, in order, that take a reader from `before` to `after`. Slot 0
 /// is "other" and never changes.
+///
+/// Every `Vacate` comes before every `Occupy` and `Relabel`. A slot's banks
+/// are then zeroed while no device maps to them, and a device that moves to
+/// another slot (a new occupant with the same `dev_t`, such as a loop device
+/// attached again with a new `diskseq` while a lower slot is free) is first
+/// deleted from the lookup map under its old slot and then mapped to its new
+/// one. Vacating slot by slot would delete the mapping the lower slot's
+/// `Occupy` had just written, and the device would count in slot 0 from then
+/// on.
 pub fn slot_changes<T: SlotItem>(before: &Assignment<T>, after: &Assignment<T>) -> Vec<SlotChange> {
-    let mut changes = Vec::new();
+    let mut vacates = Vec::new();
+    let mut rest = Vec::new();
     let slots = before.slots.len().max(after.slots.len());
     for slot in 1..slots {
         let old = before.slots.get(slot).and_then(Option::as_ref);
@@ -98,20 +106,21 @@ pub fn slot_changes<T: SlotItem>(before: &Assignment<T>, after: &Assignment<T>) 
         }
         let same_device = matches!((old, new), (Some(o), Some(n)) if o.same_device(n));
         if same_device {
-            changes.push(SlotChange::Relabel { slot });
+            rest.push(SlotChange::Relabel { slot });
             continue;
         }
         if let Some(old) = old {
-            changes.push(SlotChange::Vacate {
+            vacates.push(SlotChange::Vacate {
                 slot,
                 dev: old.dev(),
             });
         }
         if new.is_some() {
-            changes.push(SlotChange::Occupy { slot });
+            rest.push(SlotChange::Occupy { slot });
         }
     }
-    changes
+    vacates.extend(rest);
+    vacates
 }
 
 /// A source of slot assignments: a table of devices and its lookup map's
@@ -135,6 +144,16 @@ pub trait SlotTable: 'static {
     /// Ask for a rescan on the next `current()`: slot 0 moved, so a device
     /// the table does not know is producing events.
     fn request_rescan();
+
+    /// The BPF hash in which the program records a device it met with no
+    /// slot (`dev_t` → the table's own value layout), or `None` when the
+    /// table finds every device it can count by itself.
+    const UNKNOWN_MAP: Option<&'static str> = None;
+
+    /// One entry of [`Self::UNKNOWN_MAP`]: the program met `dev` with no slot
+    /// and described it as `value`. The reader deletes the entry after this
+    /// call; the next rescan decides whether the device gets a slot.
+    fn note_unknown(_dev: u32, _value: &[u8]) {}
 }
 
 #[cfg(test)]

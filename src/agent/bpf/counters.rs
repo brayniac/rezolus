@@ -500,6 +500,8 @@ pub(crate) fn slot_index(
 /// changes; a vacant slot under it reads absent.
 pub struct SlotCounters<'a, T: SlotTable> {
     lookup: &'a Map<'a>,
+    /// `T::UNKNOWN_MAP`, drained when slot 0 moves.
+    unknown: Option<&'a Map<'a>>,
     maps: Vec<SlotMap<'a>>,
     applied: Arc<Assignment<T::Item>>,
 }
@@ -536,7 +538,14 @@ impl<'a, T: SlotTable> SlotCounters<'a, T> {
     /// A reader for every counter map the program indexes through `lookup`.
     /// The lookup map is written by this reader alone, so a slot's banks in
     /// every map are zeroed before the slot's new device is mapped to it.
-    pub fn new(lookup: &'a Map, members: Vec<SlotMember<'a>>) -> Self {
+    ///
+    /// `unknown` is the program's map of devices it met with no slot
+    /// (`T::UNKNOWN_MAP`), when the table has one.
+    pub fn new(
+        lookup: &'a Map,
+        unknown: Option<&'a Map<'a>>,
+        members: Vec<SlotMember<'a>>,
+    ) -> Self {
         let maps = members
             .into_iter()
             .map(|(map, counters, group, identity)| {
@@ -580,6 +589,7 @@ impl<'a, T: SlotTable> SlotCounters<'a, T> {
 
         let mut this = Self {
             lookup,
+            unknown,
             maps,
             applied: Arc::new(Assignment::empty(T::SLOTS)),
         };
@@ -690,7 +700,30 @@ impl<'a, T: SlotTable> SlotCounters<'a, T> {
         }
 
         if other_moved {
+            self.drain_unknown();
             T::request_rescan();
+        }
+    }
+
+    /// Hand every entry of the unknown-device map to the table and delete
+    /// it. The program inserts an entry only when none exists for the
+    /// device, so a device still without a slot is recorded again on its
+    /// next event, at most once per drain.
+    fn drain_unknown(&self) {
+        let Some(unknown) = self.unknown else {
+            return;
+        };
+        let keys: Vec<Vec<u8>> = unknown.keys().collect();
+        for key in keys {
+            let Ok(dev) = <[u8; 4]>::try_from(key.as_slice()).map(u32::from_ne_bytes) else {
+                continue;
+            };
+            if let Ok(Some(value)) = unknown.lookup(&key, MapFlags::ANY) {
+                T::note_unknown(dev, &value);
+            }
+            if let Err(e) = unknown.delete(&key) {
+                debug!("{}: delete dev {dev:#x} from the unknown map: {e}", T::NAME);
+            }
         }
     }
 }

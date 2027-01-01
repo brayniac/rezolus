@@ -222,6 +222,7 @@ fn init(config: Arc<Config>) -> SamplerResult {
         if !requests {
             skip.extend([
                 &mut maps.bdev_slots,
+                &mut maps.bdev_unknown,
                 &mut maps.counters,
                 &mut maps.errors,
                 &mut maps.requeues,

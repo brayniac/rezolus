@@ -57,32 +57,77 @@ static __always_inline struct gendisk* request_disk(struct request* rq, bool btf
 }
 
 // The dev_t of a disk, MKDEV(major, first_minor), as its /sys/block/<name>/dev
-// file spells it; 0 (no mapping, slot 0) for NULL.
+// file spells it (a hidden disk has the dev_t but not the file).
 static __always_inline u32 disk_dev(struct gendisk* disk, bool btf) {
-    if (!disk) {
-        return 0;
-    }
-
     u32 major = BTF_READ(btf, disk, major);
     u32 minor = BTF_READ(btf, disk, first_minor);
     return (major << BDEV_MINORBITS) | minor;
 }
 
-// The slot for a device: its assignment, or 0 ("other") for a device the
-// table does not know yet, or a stale value past the bound.
-static __always_inline u32 bdev_slot(u32 dev) {
-    u32* slot = bpf_map_lookup_elem(&bdev_slots, &dev);
+// The kernel's DISK_NAME_LEN: the size of gendisk's disk_name.
+#define BDEV_NAME_LEN 32
 
-    if (slot && *slot < MAX_BLOCK_DEVICES) {
-        return *slot;
+// A disk the program met with no slot, as it reads it: its name and, from
+// v5.15, its diskseq (0 before).
+struct bdev_name {
+    char name[BDEV_NAME_LEN];
+    u64 diskseq;
+};
+
+// dev_t -> name of disks met with no slot. BPF inserts an entry (never
+// overwrites one) on a lookup miss; userspace drains the map when slot 0
+// moves and deletes what it read. It is how userspace learns a disk it cannot
+// find in /sys/block by its dev_t: a hidden disk, such as a native NVMe
+// multipath path (`nvme0c0n1`), has a dev_t but no `dev` file. Only a miss
+// touches it, so a request on a disk with a slot never does.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, u32);
+    __type(value, struct bdev_name);
+    __uint(max_entries, MAX_BLOCK_DEVICES);
+} bdev_unknown SEC(".maps");
+
+// gendisk's diskseq, added in v5.15 (87eb71074845).
+struct gendisk___diskseq {
+    u64 diskseq;
+};
+
+// Record a disk that has no slot, once until userspace has read it. The name
+// is read with bpf_probe_read_kernel_str for both program flavours: a char
+// array is not a pointer field BTF_READ could load directly.
+static __noinline void bdev_note_unknown(struct gendisk* disk, u32 dev) {
+    struct bdev_name entry = {};
+    struct gendisk___diskseq* d = (void*)disk;
+
+    if (bpf_map_lookup_elem(&bdev_unknown, &dev)) {
+        return;
     }
-
-    return 0;
+    BPF_CORE_READ_STR_INTO(&entry.name, disk, disk_name);
+    if (bpf_core_field_exists(d->diskseq)) {
+        entry.diskseq = BPF_CORE_READ(d, diskseq);
+    }
+    bpf_map_update_elem(&bdev_unknown, &dev, &entry, BPF_NOEXIST);
 }
 
-// The slot of the disk a request belongs to.
+// The slot of the disk a request belongs to: its assignment, or 0 ("other")
+// for a disk the table does not know yet (recorded in bdev_unknown), a stale
+// value past the bound, or a request with no disk.
 static __always_inline u32 request_slot(struct request* rq, bool btf) {
-    return bdev_slot(disk_dev(request_disk(rq, btf), btf));
+    struct gendisk* disk = request_disk(rq, btf);
+    u32 dev, *slot;
+
+    if (!disk) {
+        return 0;
+    }
+
+    dev = disk_dev(disk, btf);
+    slot = bpf_map_lookup_elem(&bdev_slots, &dev);
+    if (slot) {
+        return *slot < MAX_BLOCK_DEVICES ? *slot : 0;
+    }
+
+    bdev_note_unknown(disk, dev);
+    return 0;
 }
 
 // Index of `counter` in CPU `cpu`'s bank for `slot`; the reader computes the
