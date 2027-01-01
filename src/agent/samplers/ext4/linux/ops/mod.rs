@@ -49,8 +49,8 @@
 //! cannot attach to a function (`kernel_can_fentry`: not in BTF, or aarch64
 //! before 6.4) or its signature is none of these, that operation's programs
 //! are not loaded and are listed in the sampler's status as unsupported,
-//! and its series (and, for write, `ext4_write_bytes`) are absent, as they
-//! are with `lookup = false`. See
+//! and its counters (and, for write, `ext4_write_bytes`) are absent and its
+//! `ext4_op_latency` has no samples, as with `lookup = false`. See
 //! docs/journal/2026-09-28-filesystem-telemetry-gaps.md (C5, C6) and
 //! docs/journal/2026-12-31-ext4-directory-operations.md.
 
@@ -497,15 +497,16 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
     let selection = select_programs(kernel, lookup);
     for (program, _, reason) in &selection.unavailable {
         if program.ends_with("_fentry") {
-            info!("{NAME}: {reason} ({kernel:?}); its series are absent");
+            info!("{NAME}: {reason} ({kernel:?}); its counters are absent and its latency has no samples");
         }
     }
     if !lookup {
-        info!("{NAME}: lookup is off in the config; the lookup series are absent");
+        info!("{NAME}: lookup is off in the config; the lookup counters are absent and its latency has no samples");
     }
     let loaded: Vec<bool> = (0..OPS.len()).map(|op| measured(&selection, op)).collect();
 
     let cgroup_attribution = config.cgroup_attribution(NAME);
+    let latency_loaded = loaded.clone();
 
     let mut builder = BpfBuilder::new(
         &config,
@@ -537,6 +538,30 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
             .as_mut()
             .expect("the program declares read-only data")
             .cgroup_attribution = cgroup_attribution as u8;
+        // An operation's latency map is named only by its own exit programs.
+        // Where those are not loaded the map is not registered either, so the
+        // builder would leave it at its declared size, one slice per MAX_CPUS.
+        {
+            let maps = &mut open.maps;
+            for (map, loaded) in [
+                &mut maps.fsync_latency,
+                &mut maps.unlink_latency,
+                &mut maps.write_latency,
+                &mut maps.rename_latency,
+                &mut maps.lookup_latency,
+                &mut maps.create_latency,
+                &mut maps.mkdir_latency,
+            ]
+            .into_iter()
+            .zip(&latency_loaded)
+            {
+                if !loaded {
+                    if let Err(e) = map.set_autocreate(false) {
+                        debug!("{NAME}: could not leave a map out of the object: {e}");
+                    }
+                }
+            }
+        }
         if !cgroup_attribution {
             let maps = &mut open.maps;
             for map in [
@@ -566,8 +591,8 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
 
     // The latencies share ONE group: like entities of one family,
     // distinguished by `op` — see stats.rs.
-    // An operation whose programs are not loaded registers none of its
-    // series, so they are absent.
+    // An operation whose programs are not loaded registers no histogram, so
+    // its latency has no samples (and its counters are absent).
     for (op, _) in OPS.iter().zip(&loaded).filter(|(_, m)| **m) {
         builder = builder.histogram(op.latency_map, op.latency, &LATENCIES_ACQ);
     }
@@ -1015,7 +1040,32 @@ mod tests {
                 [op.cgroup_ops_map, op.cgroup_time_map],
                 "cgroup_account {label}"
             );
+            // A new cgroup's counters start at zero in every per-cgroup map.
+            let source = include_str!("mod.bpf.c");
+            for map in [op.cgroup_ops_map, op.cgroup_time_map] {
+                let call = format!("cgroup_zero(&{map}, cgroup_id);");
+                assert!(source.contains(&call), "mod.bpf.c lacks {call}");
+            }
         }
+    }
+
+    /// `pre_load` leaves out the latency map of each operation that is not
+    /// loaded by zipping a list of the maps with `loaded`, which follows `OPS`:
+    /// the list must name `OPS`' latency maps in `OPS`' order.
+    #[test]
+    fn unloaded_latency_maps_follow_ops() {
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("for (map, loaded) in [")
+            .expect("pre_load zips the latency maps with `loaded`");
+        let list = &source[start..];
+        let list = &list[..list.find(']').unwrap()];
+        let maps: Vec<&str> = list
+            .match_indices("maps.")
+            .map(|(i, _)| list[i + 5..].split(',').next().unwrap().trim())
+            .collect();
+        let expected: Vec<&str> = OPS.iter().map(|op| op.latency_map).collect();
+        assert_eq!(maps, expected);
     }
 
     /// No program is both required and unavailable, and the tracepoint pairs

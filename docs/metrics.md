@@ -1110,13 +1110,15 @@ regular file (open with `O_CREAT` of a name that does not exist, or `mknod`
 of a regular file), and `mkdir`. A file made by `O_TMPFILE`, `mknod` of a
 device, FIFO or socket, `symlink` or `link` is not counted as a create.
 Creating a file whose name is not in the dentry cache runs a lookup first
-(the one that finds the name free) and then the create, so both count it. Lookup is the one operation here
-whose rate follows the dentry cache rather than the application: on a tree
-larger than the cache it runs on most opens and `stat`s. It costs what the
-other operations do per call (the same two programs' shape: 31 instructions
-at entry, 88 at exit with `cgroup_attribution` off), and it can be left out
-with `lookup = false` in the sampler's section, which leaves its programs
-unloaded and its series absent.
+(the one that finds the name free) and then the create, so both count it.
+
+Lookup is the one operation here whose rate follows the dentry cache rather
+than the application: on a tree larger than the cache it runs on most opens
+and `stat`s. It costs what the other operations do per call (the same two
+programs' shape: 31 instructions at entry, 88 at exit with
+`cgroup_attribution` off), and it can be left out with `lookup = false` in
+the sampler's section, which leaves its programs unloaded, its counters
+absent and its `ext4_op_latency` without samples.
 
 **Opt-in.** Both probes of a pair run on the request path once per call, so
 this is the most expensive of the ext4 samplers: measured at +4,070
@@ -1160,8 +1162,9 @@ function's signature from BTF and loads only an exit program written for it:
 `ext4_mkdir` with four, returning `int` (through 6.14) or a dentry pointer
 (6.15 on). If fentry cannot attach to one of the functions (not in BTF, or
 aarch64 before 6.4) or its signature is none of these, that operation's
-series are absent (for write, `ext4_write_bytes` too) while the rest run, and
-`rezolus status` shows the sampler unsupported and names the operation.
+counters are absent (for write, `ext4_write_bytes` too) and its
+`ext4_op_latency` has no samples, while the rest run, and `rezolus status`
+shows the sampler unsupported and names the operation.
 
 | Metric | Description | Metadata |
 |--------|-------------|----------|

@@ -8,9 +8,9 @@
 // docs/journal/2026-09-28-filesystem-telemetry-gaps.md (C2, C3).
 //
 // Every hook but the two directory-split ones is a tracepoint with a tp_btf
-// twin and a raw_tp twin sharing one handler; mod.rs disables the unused twin per hook on
-// kernel_btf_has_tracepoints (module BTF included: ext4 is a module on most
-// x86_64 distribution kernels).
+// twin and a raw_tp twin sharing one handler; mod.rs disables the unused twin
+// per hook on kernel_btf_has_tracepoints (module BTF included: ext4 is a
+// module on most x86_64 distribution kernels).
 
 #include <vmlinux.h>
 #include "../../../agent/bpf/helpers.h"

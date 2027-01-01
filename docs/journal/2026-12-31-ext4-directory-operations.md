@@ -142,23 +142,26 @@ lookup should cost about 0.73 µs of program time (339 + 651 - 265 ns) plus
 about 0.3 µs of trampoline, some 1.0 µs, with `cgroup_attribution` off. This
 is an inference from the rename measurement, not a measurement.
 
-Map memory, allocated by the kernel when the sampler loads, whether or not
-`lookup` is on (every exit program's `op_end` names every operation's maps,
-so none can be left out of the object). The `ext4_ops` counter map grows
-from 8 to 12 MiB: its per-filesystem bank goes from 16 to 24 counters (22
-used), times `MAX_CPUS` (1024) times `MAX_FILESYSTEMS` (64) times 8 bytes.
-The three new latency histograms are about 3.9 MiB each (496 buckets times
-1024 slices times 8 bytes), 11.6 MiB together. With `cgroup_attribution` on,
-the six new per-cgroup maps add 3 MiB (4096 cgroups times 16 shards times 8
-bytes each). `ext4_alloc`'s bank already had room for the two split
-counters (22 of 24 used before), so it stays 12 MiB; the split record map
-holds at most 1024 entries of 12 bytes.
+Map memory, allocated by the kernel when the sampler loads. The `ext4_ops`
+counter map grows from 8 to 12 MiB, whether or not `lookup` is on: its
+per-filesystem bank goes from 16 to 24 counters (22 used), times `MAX_CPUS`
+(1024) times `MAX_FILESYSTEMS` (64) times 8 bytes. Each of the three new
+latency histograms takes 3,968 bytes per possible CPU (496 buckets times 8
+bytes), since the builder sizes a histogram to the possible CPUs before
+load: 744 KiB for the three at 64 CPUs, 11.6 MiB at the 1024 maximum. The
+histogram of an operation whose programs are not loaded is not created.
+With `cgroup_attribution` on, the six new per-cgroup maps add 3 MiB (4096
+cgroups times 16 shards times 8 bytes each), also with `lookup = false`,
+because every exit program zeroes all of them for a new cgroup.
+`ext4_alloc`'s bank already had room for the two split counters (22 of 24
+used before), so it stays 12 MiB; the split record map holds at most 1024
+entries of 12 bytes.
 
 Because lookups follow dentry-cache misses rather than the application's
 call rate, they are the one operation whose rate can be far above the
 others (every `stat` and `open` of a cold name). Hence the `lookup` part:
-`lookup = false` in `[samplers.ext4_ops]` leaves both programs unloaded and
-the lookup series absent.
+`lookup = false` in `[samplers.ext4_ops]` leaves both programs unloaded, the
+lookup counters absent and its latency without samples.
 
 ## Test to run (acceptance of #1534)
 
