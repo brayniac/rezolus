@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import {
-    createDataApi, setDisplayMode, setStepOverride, setRangeOverride, clearDisplayTiles,
+    createDataApi, setDisplayMode, setStepOverride, setRangeOverride, clearDisplayTiles, chartCellWidth,
 } from '../src/viewer/assets/lib/data.js';
 import { ViewerApi } from '../src/viewer/assets/lib/viewer_api.js';
 import {
@@ -89,11 +89,13 @@ const displayBody = (series) => {
     return buf;
 };
 
-// The width the page measures a chart's budget from: with no chart cell,
-// half the window (data.js `pixelBudget`), so a budget of a quarter of
-// that, between 75 and 300.
+// The width a chart's budget is computed from: the half-width chart cell
+// the layout draws at the window's width (data.js `pixelBudget`), so a
+// budget of a quarter of that, between 75 and 300. 1400 and 800 px windows
+// draw about the same cell (570 and 572 px), so the tests that need two
+// budgets use 1400 and 1000.
 const setWindowWidth = (px) => { globalThis.window = { innerWidth: px }; };
-const BUDGET_AT = (px) => Math.round(Math.max(300, Math.min(1200, px / 2)) / 4);
+const BUDGET_AT = (px) => Math.round(Math.max(300, Math.min(1200, chartCellWidth(px))) / 4);
 
 // Display responses recorded and answered with `body`; restore() puts the
 // transport back.
@@ -127,13 +129,13 @@ for (const [name, mkPlot] of [['line', linePlot], ['quantile', percentilePlot]])
             assert.strictEqual(sent.points, BUDGET_AT(1400));
             // The window is resized before the panel asks: the chart was
             // drawn with the first budget, and is measured with it.
-            setWindowWidth(800);
+            setWindowWidth(1000);
             const queries = api.buildEffectiveQueries(plot, { sectionRoute: '/cpu' });
             const params = api.chartQueryParams(plot, queries, meta);
             assert.deepStrictEqual(params, {
                 ...sent, scope: plot.scope ?? null, rateMode: 'grid', drawnStart: 1000, drawnEnd: 1600,
             });
-            assert.notStrictEqual(BUDGET_AT(800), sent.points);
+            assert.notStrictEqual(BUDGET_AT(1000), sent.points);
         } finally {
             restore();
             delete globalThis.window;
@@ -171,7 +173,7 @@ test('a chart drawn from a cached tile is measured with the tile\'s budget and r
         assert.strictEqual(calls.display.length, 1);
         const first = calls.display[0];
         // A narrower window and another layout: served from the tile.
-        setWindowWidth(800);
+        setWindowWidth(1000);
         setRangeOverride({ start: 1100, end: 1200 });
         const plot = linePlot();
         await api.processDashboardData(section([plot]), null, '/cpu');
@@ -205,7 +207,7 @@ test('a chart is measured with the cached tile that served it, not another of it
     try {
         setWindowWidth(1400);
         await api.processDashboardData(section([linePlot()]), null, '/cpu');
-        setWindowWidth(800);
+        setWindowWidth(1000);
         setRangeOverride({ start: 1100, end: 1300 });
         await api.processDashboardData(section([linePlot()]), null, '/cpu');
         assert.strictEqual(calls.display.length, 2, 'the first tile is too coarse');
@@ -576,7 +578,7 @@ test('a per-entity gauge heatmap served from a cached tile keeps the tile\'s col
     });
     try {
         // Fetched over 600 s with 300 buckets: 2 s columns.
-        setWindowWidth(2400);
+        setWindowWidth(2800);
         await api.processDashboardData(section([gauge()]), null, '/cpu');
         assert.strictEqual(calls.display[0].points, 300);
         // A 100 s window at another budget would have 1 s columns; the
