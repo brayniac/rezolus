@@ -844,11 +844,13 @@ export function createGroupComponent(getState) {
             // font-size and isn't squeezed by the absolute-positioned
             // header overlay. The header keeps the title, the fidelity
             // marker of a chart whose samples it shows badly (one capture
-            // only), and the compare toggles.
-            const chartHeader = (_opts, spec) => m('div.chart-header', [
+            // only; `judged` false for a histogram chart while the heatmap
+            // is on, since the expanded chart opens in percentile mode), and the
+            // compare toggles.
+            const chartHeader = (_opts, spec, judged = true) => m('div.chart-header', [
                 m('div.chart-title-row', [
                     m('span.chart-title', _opts.title),
-                    !compareMode && spec && fidelityMarker(pageFidelity, sectionRoute, spec),
+                    !compareMode && judged && spec && fidelityMarker(pageFidelity, sectionRoute, spec),
                     compareMode && spec && compareToggle(spec, {
                         compareMode, toggles, setChartToggle,
                     }),
@@ -955,7 +957,7 @@ export function createGroupComponent(getState) {
                         && m('p.chart-description', renderSpec.opts.description),
                     chartErrata(spec),
                     m('div.chart-wrapper', [
-                        chartHeader(renderSpec.opts, renderSpec),
+                        chartHeader(renderSpec.opts, renderSpec, !(isHistogramChart && heatmapEnabled)),
                         chartBody(renderSpec, spec),
                         expandLink(spec, sectionRoute),
                         selectButton(spec, sectionRoute, sectionName, attrs.name, pinCompareMeta(

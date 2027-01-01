@@ -44,16 +44,16 @@ const logSectionTemplateError = (view) => {
     console.warn(message);
 };
 
-// A query's scope as the backend reads it: the uuids of the sources it
-// reads, separated by commas (`display_wire::parse_scope`), or null to read
-// every source. `scope` is an array of uuids, a string of them, or
-// null/undefined. An empty array is refused rather than read as every
-// source, which would read every recording of a combined archive.
 // How long a fidelity batch holds the page's thread before yielding it
 // (getFidelityBatch): a chart is not split, so one slow chart holds it
 // longer.
 const FIDELITY_SLICE_MS = 40;
 
+// A query's scope as the backend reads it: the uuids of the sources it
+// reads, separated by commas (`display_wire::parse_scope`), or null to read
+// every source. `scope` is an array of uuids, a string of them, or
+// null/undefined. An empty array is refused rather than read as every
+// source, which would read every recording of a combined archive.
 const scopeArg = (scope) => {
     if (scope === null || scope === undefined) return null;
     if (typeof scope === 'string') return scope;

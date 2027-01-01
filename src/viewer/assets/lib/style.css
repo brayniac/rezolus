@@ -3339,3 +3339,10 @@ main {
 .chart-fidelity-marker:focus-visible {
     background: color-mix(in srgb, var(--warning) 15%, transparent);
 }
+/* On a phone the title may take two lines: keep the marker on the title's
+   row as an icon, rather than wrapping it over the plot. */
+@media (max-width: 767px) {
+    .chart-title-row:has(> .chart-fidelity-marker) { flex-wrap: nowrap; }
+    .chart-fidelity-marker { flex: none; }
+    .chart-fidelity-marker span { display: none; }
+}

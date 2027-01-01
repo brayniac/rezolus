@@ -249,20 +249,35 @@ export const getDisplayMode = () => _displayMode;
 
 // Column budget for histogram bucket heatmaps, about one per CSS pixel of a
 // chart cell; `displayBudget` divides it by `BUCKET_PX` for display series.
-// Charts render two per row, so measure an actual chart cell when one exists
-// (exact on a zoom refetch — it handles full- vs half-width) and fall back to
-// half the viewport on first load. devicePixelRatio is intentionally NOT
-// applied: sub-CSS-pixel detail isn't distinguishable in the envelope, and
-// multiplying by it was over-fetching ~4× on half-width retina charts. The
-// upper clamp also caps the histogram bucket-heatmap columns (downsampled to
-// 500 in histogram_heatmap.js regardless).
+// It is the width of a half-width chart cell as the layout gives it for the
+// viewport's width, computed rather than measured: a measured cell exists
+// only once a page is laid out (so a page opened by a link would fetch at
+// another budget than the same page reached from another), and the first
+// cell of a page may be full-width. Every fetch at one window width then
+// uses one budget, the dashboard's and the expanded chart's alike, so the
+// expanded chart's Fidelity panel judges what the dashboard judged.
+// devicePixelRatio is intentionally NOT applied: sub-CSS-pixel detail isn't
+// distinguishable in the envelope, and multiplying by it was over-fetching
+// ~4× on half-width retina charts. The upper clamp also caps the histogram
+// bucket-heatmap columns (downsampled to 500 in histogram_heatmap.js
+// regardless).
 const BUDGET_MIN = 300;
 const BUDGET_MAX = 1200;
-const pixelBudget = () => {
+// The layout's figures: style.css's --sidebar-width and --content-padding
+// (12px below 768px, where the sidebar leaves the row), and the 2rem gap of
+// charts.css's `.group .charts`, two columns from 1200px.
+const SIDEBAR_PX = 180;
+const PADDING_PX = 24;
+const NARROW_PADDING_PX = 12;
+const COLUMN_GAP_PX = 32;
+export const chartCellWidth = (viewport) => {
+    if (viewport >= 1200) return (viewport - SIDEBAR_PX - 2 * PADDING_PX - COLUMN_GAP_PX) / 2;
+    if (viewport >= 768) return viewport - SIDEBAR_PX - 2 * PADDING_PX;
+    return viewport - 2 * NARROW_PADDING_PX;
+};
+export const pixelBudget = () => {
     if (typeof window === 'undefined') return 500;
-    let w = 0;
-    try { w = document.querySelector('.chart-cell')?.clientWidth || 0; } catch (_) { /* no DOM */ }
-    if (!w) w = (window.innerWidth || 1000) / 2;
+    const w = chartCellWidth(window.innerWidth || 1000);
     return Math.max(BUDGET_MIN, Math.min(BUDGET_MAX, Math.round(w)));
 };
 

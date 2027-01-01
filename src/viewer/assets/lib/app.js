@@ -11,7 +11,7 @@ import { TopNav, Sidebar, countCharts, formatSize } from './ui/layout.js';
 import { collectGroupPlots, baseRoute, sectionCompares, defaultLandingRoute } from './features/group_utils.js';
 import { CpuTopology } from './features/topology.js';
 import { PageFidelity } from './features/fidelity_markers.js';
-import { executePromQLRangeQuery, currentMetadata, pinTimeRange, defaultRangeFor, applyResultToPlot, fetchHeatmapsForGroups, substituteCgroupPattern, processDashboardData, clearMetadataCache, clearDisplayTiles, setStepOverride, getStepOverride, setSelectedNode, setSelectedInstance, getSelectedNode, setSelectedGpus, getSelectedGpus, injectLabel, setDisplayMode, getDisplayMode, setRangeOverride, getRangeOverride, clampRangeToExtent, sameExtent, singleInstantNotice, nativeInterval, stepAtLeast, CAPTURE_BASELINE, CAPTURE_EXPERIMENT, listCaptures, captureMetadata, clearCaptureMemo, chartQueryParams, heatmapQueryParams, buildEffectiveQueries } from './data.js';
+import { executePromQLRangeQuery, currentMetadata, pinTimeRange, defaultRangeFor, applyResultToPlot, fetchHeatmapsForGroups, substituteCgroupPattern, processDashboardData, clearMetadataCache, clearDisplayTiles, setStepOverride, getStepOverride, setSelectedNode, setSelectedInstance, getSelectedNode, setSelectedGpus, getSelectedGpus, injectLabel, setDisplayMode, getDisplayMode, setRangeOverride, getRangeOverride, clampRangeToExtent, sameExtent, singleInstantNotice, nativeInterval, stepAtLeast, CAPTURE_BASELINE, CAPTURE_EXPERIMENT, listCaptures, captureMetadata, clearCaptureMemo, chartQueryParams, buildEffectiveQueries } from './data.js';
 
 // Opt line-ish charts into display (boxplot decimation) mode: they fetch the
 // decimated boxplot binary instead of the full native-resolution JSON matrix.
@@ -433,12 +433,14 @@ const plotDrawn = (plot) => Array.isArray(plot.data)
 
 // Ask once about every chart the page at `/<section>` draws, with what each
 // was fetched with: the query of the section's fetch (chartQueryParams, as
-// the expanded chart's Fidelity panel takes it), or a histogram chart's
-// heatmap while the heatmap is on. Called when the page's charts have
-// their data (a load, a zoom's refetch, a step change's reload) and when
-// the heatmap is switched; PageFidelity sends nothing when the charts were
-// fetched as for the last request. `shown` when the route is being entered
-// (m.route.get() still names the last one). Not for a page not shown, a comparison
+// the expanded chart's Fidelity panel takes it). While the heatmap is on,
+// histogram charts are left out: the expanded chart opens in percentile
+// mode, so its panel would judge another query than the page draws. Called
+// when the page's charts have their data (a load, a zoom's refetch, a step
+// change's reload), when a cached page is entered, and when the heatmap is
+// switched; PageFidelity sends nothing when the charts were fetched as for
+// the last request. `shown` when the route is being entered (m.route.get()
+// still names the last one). Not for a page not shown, a comparison
 // (the markers would describe the baseline alone), a live or followed
 // recording (its range moves on each poll), or the cgroups page, whose
 // charts have no header.
@@ -460,17 +462,31 @@ const requestPageFidelity = async (section, { shown = false } = {}) => {
     for (const group of data.groups) {
         for (const plot of collectGroupPlots(group)) {
             if (!plot.promql_query || !plot.opts?.id || !plotDrawn(plot)) continue;
-            let params;
-            if (heatmapEnabled && isHistogramPlot(plot)) {
-                params = heatmapQueryParams(plot, meta);
-            } else {
-                const queries = buildEffectiveQueries(plot, opts);
-                params = queries && chartQueryParams(plot, queries, meta);
-            }
+            // A histogram chart drawn as a heatmap is not asked about: its
+            // marker's link opens the expanded chart in percentile mode,
+            // whose panel judges the percentile query.
+            if (heatmapEnabled && isHistogramPlot(plot)) continue;
+            const queries = buildEffectiveQueries(plot, opts);
+            const params = queries && chartQueryParams(plot, queries, meta);
             if (params) charts.push({ id: plot.opts.id, params });
         }
     }
     await pageFidelity.request(route, charts);
+};
+
+// The route table `table`, each route's onmatch first aborting the
+// fidelity request of a page being left that has no answer yet, so a page
+// the reader moved on from gives its query slot back.
+const leavingAbortsFidelity = (table) => {
+    for (const def of Object.values(table)) {
+        if (typeof def.onmatch !== 'function') continue;
+        const onmatch = def.onmatch;
+        def.onmatch = function (params, requestedPath, ...rest) {
+            pageFidelity.leave(String(requestedPath || '').split('?')[0]);
+            return onmatch.call(this, params, requestedPath, ...rest);
+        };
+    }
+    return table;
 };
 
 // `cgroupPattern` replaces the selector's selection for this load: an
@@ -689,6 +705,9 @@ const refetchCurrentSectionInPlace = async ({ signal, isStale } = {}) => {
     // No cached section yet (shouldn't happen from a zoom) → fall back to the
     // full reload path rather than silently doing nothing.
     if (!data) { await reloadCurrentSection(); return; }
+    // The page's charts are about to show the window: their last verdicts
+    // describe the range they showed before.
+    pageFidelity.drop(currentRoute);
     try {
         // Refetch the line/scatter display data and — in heatmap mode — the
         // bucket heatmaps for the same window, concurrently. Both fetch paths
@@ -879,8 +898,10 @@ const changeNode = async (nodeName) => {
     setSelectedNode(nodeName);
     writeViewState({ node: nodeName });
     // Service routes don't depend on the node selector — keep their
-    // caches and skip reload when one is the active route.
+    // caches (and their fidelity markers) and skip reload when one is the
+    // active route.
     clearNonServiceResponses(sectionCacheState);
+    pageFidelity.dropWhere((route) => !route.startsWith('/service/'));
     invalidateLoadsWhere((section) => !section.startsWith('service/'));
     for (const route of Array.from(heatmapDataCache.keys())) {
         if (!route.startsWith('/service/')) {
@@ -904,6 +925,7 @@ const changeGpu = async (gpus) => {
     // Only the GPU section's charts depend on this; drop its cached data and
     // reload so the queries re-run with the id filter applied.
     clearNonServiceResponses(sectionCacheState);
+    pageFidelity.dropWhere((route) => !route.startsWith('/service/'));
     invalidateLoadsWhere((section) => !section.startsWith('service/'));
     for (const route of Array.from(heatmapDataCache.keys())) {
         if (baseRoute(route) === '/gpu') heatmapDataCache.delete(route);
@@ -920,6 +942,7 @@ const changeInstance = async (serviceName, instanceId) => {
     writeViewState({ instance: instanceId });
     const svcKey = `service/${serviceName}`;
     delete sectionResponseCache[svcKey];
+    pageFidelity.drop(`/${svcKey}`);
     m.redraw();
     await reloadCurrentSection();
 };
@@ -948,6 +971,7 @@ const changeGranularity = async (step) => {
     // serving the old step's decimated tiles — clear it explicitly.
     clearDisplayTiles();
     clearSectionResponses(sectionCacheState);
+    pageFidelity.clear();
     invalidateLoads();
     heatmapDataCache.clear();
     // A zoom refetch waiting on the old load is superseded too.
@@ -993,7 +1017,7 @@ const toggleGlobalHeatmap = async (sectionRoute, groups) => {
     } else {
         m.redraw();
     }
-    // The histogram charts now draw the other query.
+    // The histogram charts are now asked about, or no longer.
     requestPageFidelity(section).catch(() => {});
 };
 
@@ -1582,7 +1606,7 @@ const initDashboard = (config = {}) => {
     }
 
     m.route.prefix = '#';
-    m.route(document.body, defaultRoute, {
+    m.route(document.body, defaultRoute, leavingAbortsFidelity({
         '/:section/chart/:chartId': {
             onmatch(params) {
                 const sectionKey = params.section;
@@ -1656,6 +1680,8 @@ const initDashboard = (config = {}) => {
             getSections: getCachedSections,
             withSharedSections: withCachedSections,
             getDefaultRoute: () => defaultRoute,
+            // A cached service page is asked about as a built-in one is.
+            onEnterCached: (section) => { requestPageFidelity(section, { shown: true }).catch(() => {}); },
         }),
         // Foreign-source ("simple capture") sections + their expanded single
         // charts. Unlike built-in/service sections these carry no
@@ -1839,7 +1865,7 @@ const initDashboard = (config = {}) => {
                 return cachedView(params.section, requestedPath);
             },
         },
-    });
+    }));
 
     // Initial title refresh — m.route's onmatch may resolve before
     // fileMetadata is set on first load, and same-path reload (Load
@@ -1901,4 +1927,7 @@ const noteRecordingExtent = async (meta) => {
     }
 };
 
-export { initDashboard, SectionContent, sectionResponseCache, cacheSectionResponse, bootstrapSharedSections, clearViewerCaches, resetLinkedViewState, reapplyFileMetadata, chartsState, loadSection, preloadSections, getHeatmapEnabled, heatmapDataCache, fetchSectionHeatmapData, getActiveCgroupPattern, getRecording, setRecording, stopRefreshing, noteRecordingExtent, attachExperiment, detachExperiment, durationFromFileMetadata, setChartToggle };
+// The dashboard's fidelity verdicts, for tests.
+const getPageFidelity = () => pageFidelity;
+
+export { getPageFidelity, initDashboard, SectionContent, sectionResponseCache, cacheSectionResponse, bootstrapSharedSections, clearViewerCaches, resetLinkedViewState, reapplyFileMetadata, chartsState, loadSection, preloadSections, getHeatmapEnabled, heatmapDataCache, fetchSectionHeatmapData, getActiveCgroupPattern, getRecording, setRecording, stopRefreshing, noteRecordingExtent, attachExperiment, detachExperiment, durationFromFileMetadata, setChartToggle };

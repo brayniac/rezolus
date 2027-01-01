@@ -114,7 +114,31 @@ export class PageFidelity {
         return this.pages.get(route)?.byId.get(String(id)) ?? null;
     }
 
-    // Forget every page (another recording, another comparison).
+    // Forget the answer for each page whose route `drop` accepts:
+    // its charts are being fetched again, so the answer would describe what
+    // they showed before. An answer still on its way is dropped too.
+    dropWhere(drop) {
+        for (const [route, page] of Array.from(this.pages)) {
+            if (!drop(route)) continue;
+            page.controller?.abort();
+            this.pages.delete(route);
+        }
+    }
+
+    // Forget the answer for the page at `route`.
+    drop(route) {
+        this.dropWhere((r) => r === route);
+    }
+
+    // The page at `route` is being entered: a request of any other page not
+    // answered yet is aborted, and that page asked again when it is next
+    // entered. Answers already in are kept.
+    leave(route) {
+        this.dropWhere((r) => r !== route && this.pages.get(r).controller != null);
+    }
+
+    // Forget every page (another recording, another comparison, another
+    // step).
     clear() {
         for (const page of this.pages.values()) page.controller?.abort();
         this.pages.clear();
@@ -151,7 +175,7 @@ export const fidelityMarker = (pageFidelity, sectionRoute, spec) => {
         href: fidelityHref(sectionRoute, id, search, prefix),
         target: '_blank',
         title: text,
-        'aria-label': text,
+        'aria-label': `Fidelity: ${text}`,
         onclick: (e) => e.stopPropagation(),
     }, [
         m('svg', { width: 12, height: 12, viewBox: '0 0 16 16', fill: 'currentColor', 'aria-hidden': 'true' },

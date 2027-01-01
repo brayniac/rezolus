@@ -118,6 +118,9 @@ const createServiceRoutes = (deps) => {
         getSections,
         withSharedSections,
         getDefaultRoute,
+        // Called with the section key when a cached service page is
+        // entered (the dashboard asks about its charts' fidelity).
+        onEnterCached = () => {},
     } = deps;
     const readCompareMode = () => (typeof getCompareMode === 'function' ? !!getCompareMode() : false);
     // Recover from a missing service section (stale URL pointing at a
@@ -280,6 +283,8 @@ const createServiceRoutes = (deps) => {
                             m.redraw();
                         })
                         .catch((err) => recoverFromMissingSection(svcKey, err));
+                } else {
+                    onEnterCached(svcKey);
                 }
                 return makeView();
             },

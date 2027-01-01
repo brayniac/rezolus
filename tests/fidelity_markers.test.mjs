@@ -173,6 +173,8 @@ test('the marker shows for a degraded chart only, in the panel\'s words, linking
     assert.equal(marker.attrs.title, [t.headline, ...t.reasons].join('\n'));
     assert.match(marker.attrs.title, /Read every 1m, drawn every 1s: about one point in 60/);
     assert.equal(marker.attrs.title, markerText(degraded));
+    // Read aloud, it starts with the word it shows.
+    assert.equal(marker.attrs['aria-label'], `Fidelity: ${markerText(degraded)}`);
     // The expanded chart, with fidelity=1 beside the view's other keys.
     assert.equal(marker.attrs.href, '?from=10&to=70&demo=demo.dendro&fidelity=1#/cpu/chart/d');
     const [search, hash] = marker.attrs.href.split('#');
@@ -183,4 +185,62 @@ test('the marker shows for a degraded chart only, in the panel\'s words, linking
 test('the link names the section\'s route and escapes the chart id', () => {
     assert.equal(fidelityHref('/cpu@host=h2', 'a b/c', '', '#'), '?fidelity=1#/cpu@host=h2/chart/a%20b%2Fc');
     assert.equal(fidelityHref('/service/vllm', 'ttft', '?fidelity=1', '#!'), '?fidelity=1#!/service/vllm/chart/ttft');
+});
+
+test('drop and dropWhere forget a page\'s answer and abort one on its way; leave aborts only unanswered pages', async () => {
+    const answer = (body) => ({
+        status: 'success', data: body.charts.map((c) => ({ id: c.id, status: 'success', data: degraded })),
+    });
+    const sent = [];
+    const pending = [];
+    const pf = new PageFidelity((body, signal) => {
+        sent.push(body);
+        return new Promise((resolve, reject) => {
+            pending.push(() => resolve(answer(body)));
+            signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+        });
+    });
+    const charts = [{ id: 'd', params: params('slow') }];
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+
+    // /a answered, /b and /service/x on their way.
+    const a = pf.request('/a', charts);
+    await flush();
+    pending.shift()();
+    await a;
+    assert.equal(pf.get('/a', 'd').verdict, 'degraded');
+    pf.request('/b', charts);
+    pf.request('/service/x', charts);
+    await flush();
+    assert.equal(sent.length, 3);
+
+    // Entering /a: /b and /service/x were not answered, so they are
+    // aborted and forgotten; /a keeps its answer.
+    pf.leave('/a');
+    assert.equal(pf.pages.has('/b'), false);
+    assert.equal(pf.pages.has('/service/x'), false);
+    assert.equal(pf.get('/a', 'd').verdict, 'degraded');
+    // A page forgotten is asked again when it is next entered.
+    pf.request('/b', charts);
+    await flush();
+    assert.equal(sent.length, 4);
+    pending.at(-1)();
+    await flush();
+    assert.equal(pf.get('/b', 'd').verdict, 'degraded');
+
+    // drop forgets one page; dropWhere those its test accepts.
+    pf.drop('/a');
+    assert.equal(pf.get('/a', 'd'), null);
+    assert.equal(pf.get('/b', 'd').verdict, 'degraded');
+    const s = pf.request('/service/y', charts);
+    await flush();
+    pending.at(-1)();
+    await s;
+    pf.dropWhere((route) => !route.startsWith('/service/'));
+    assert.equal(pf.get('/b', 'd'), null);
+    assert.equal(pf.get('/service/y', 'd').verdict, 'degraded');
+    // The same request after a drop is sent again.
+    pf.request('/b', charts);
+    await flush();
+    assert.equal(sent.length, 6);
 });
