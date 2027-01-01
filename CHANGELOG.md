@@ -411,8 +411,9 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   `/status` and `/samplers` give each such sampler `runtime_degraded`, a list
   of `{condition, reason}`, and health `degraded`, so `rezolus status` exits 1
   until the condition clears. Two conditions use it. `stuck_sweep`, for
-  `filesystem` and `hw_sensors`, is found at the first scrape after a sweep
-  has run for more than three intervals and clears when the sweep returns.
+  `filesystem`, `hw_sensors` and `gpu_nvidia`, is found at the first scrape
+  after a sweep has run for more than three intervals (for `gpu_nvidia`, three
+  intervals or 10 s, whichever is longer) and clears when the sweep returns.
   `unresolved_mounts`, for `filesystem` on Linux, is set while no local
   filesystem is selected and a candidate was skipped: a mount table without
   exactly one possible root, two mounts attached at one point on a
