@@ -282,7 +282,7 @@ them out: `sum by (op) (irate(blockio_bytes{device!~"loop.*|dm-.*"}[5m]))`.
 
 `drive_*` carries the NVMe controller (`nvme1`) in `device` where
 `blockio_*` carries the namespace (`nvme1n1`), so a join on `device`
-matches SATA and SAS disks only. A recording made by 5.x has no `device`
+matches `sd*` disks only. A recording made by 5.x has no `device`
 label; its one series per `op` is the host total, and every dashboard
 shows the same for it as for a 6.x recording.
 

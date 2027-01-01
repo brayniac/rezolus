@@ -49,7 +49,7 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   the Grafana dashboard's read and write throughput and IOPS panels now do
   too. Each disk adds 40 series, up to 2,560 per host, against 40 before.
   `drive_*` names the NVMe controller (`nvme1`) in `device`, so a join on
-  `device` matches SATA and SAS disks only. The latency and size histograms
+  `device` matches `sd*` disks only. The latency and size histograms
   and the macOS counters stay host-wide. The counter maps cost 24 KiB per
   possible CPU (1.5 MiB at 64 CPUs, against 384 KiB before), and the
   per-filesystem counter maps of `ext4_*`, `xfs_log` and `memory_pagecache`
