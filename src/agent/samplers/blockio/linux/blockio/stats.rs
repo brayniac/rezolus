@@ -6,10 +6,10 @@ use linkme::distributed_slice;
 
 /// A `blockio` counter. The Linux sampler counts it per disk in BPF: one
 /// `CounterGroup` entry per block device slot, labeled `device` (slot 0 is
-/// `device="other"`; see `crate::agent::bpf::block_devices`), so the sum over
-/// `device` is the host total. Elsewhere (the macOS sampler, and the
-/// fallback that keeps metric identity) it is one host-wide counter, as
-/// before.
+/// `device="other"`; see `crate::agent::bpf::block_devices`). Every counted
+/// request is counted under exactly one `device`, so a rate summed over
+/// `device` is the host-wide rate. On other platforms (the macOS sampler,
+/// and the fallback that keeps metric identity) it is one host-wide counter.
 macro_rules! device_counter {
     ($(#[$attr:meta])* $vis:vis static $name:ident;) => {
         #[cfg(target_os = "linux")]

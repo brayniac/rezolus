@@ -78,8 +78,12 @@ struct bdev_name {
 // overwrites one) on a lookup miss; userspace drains the map when slot 0
 // moves and deletes what it read. It is how userspace learns a disk it cannot
 // find in /sys/block by its dev_t: a hidden disk, such as a native NVMe
-// multipath path (`nvme0c0n1`), has a dev_t but no `dev` file. Only a miss
-// touches it, so a request on a disk with a slot never does.
+// multipath path (`nvme0c0n1`), has a dev_t but no `dev` file. A HASH for the
+// reason bdev_slots is one (a sparse dev_t key), and a map BPF writes, which
+// principle 5 allows off the hot path: only a request whose disk has no slot
+// touches it, with a lookup first, so a disk without a slot costs one insert
+// per drain (at most one per refresh) and a lookup per request until its next
+// scan, and a request on a disk with a slot never touches it.
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, u32);

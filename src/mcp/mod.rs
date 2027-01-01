@@ -13,7 +13,7 @@ pub(crate) use crate::parquet_tools::select::{
 pub mod anomaly_detection;
 pub(crate) mod clock;
 pub mod correlation;
-mod describe_metrics;
+pub(crate) mod describe_metrics;
 mod install;
 mod link;
 pub(crate) mod sampler_health;

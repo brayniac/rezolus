@@ -1212,14 +1212,18 @@ where
                 .map(|(name, counters, group)| CpuCounters::new(skel.map(name), counters, group))
                 .collect();
 
+            // The tables' unknown-device maps (`SlotTable::UNKNOWN_MAP`).
+            let fs_unknown =
+                <super::filesystems::Filesystems as super::slots::SlotTable>::UNKNOWN_MAP;
+            let bdev_unknown =
+                <super::block_devices::BlockDevices as super::slots::SlotTable>::UNKNOWN_MAP;
             let mut filesystem_counters: Vec<FilesystemCounters> =
                 by_lookup(self.filesystem_counters)
                     .into_iter()
                     .map(|(lookup, members)| {
                         FilesystemCounters::new(
                             skel.map(lookup),
-                            <super::filesystems::Filesystems as super::slots::SlotTable>::UNKNOWN_MAP
-                                .map(|name| skel.map(name)),
+                            fs_unknown.map(|name| skel.map(name)),
                             members
                                 .into_iter()
                                 .map(|(name, counters, group, identity)| {
@@ -1236,8 +1240,7 @@ where
                     .map(|(lookup, members)| {
                         BlockDeviceCounters::new(
                             skel.map(lookup),
-                            <super::block_devices::BlockDevices as super::slots::SlotTable>::UNKNOWN_MAP
-                                .map(|name| skel.map(name)),
+                            bdev_unknown.map(|name| skel.map(name)),
                             members
                                 .into_iter()
                                 .map(|(name, counters, group, identity)| {

@@ -8,7 +8,7 @@ const PER_CPU_EXAMPLE: &str = "sum by (id) (irate(cpu_usage[1m])) / 1e9";
 /// `(query, what it shows)`. Every one must run as written: a counter
 /// (`cpu_usage` among them) only under `rate()`/`irate()`, since the engine
 /// refuses a bare counter name.
-const QUERY_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
+pub(crate) const QUERY_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     (
         "Counter queries (irate() is the per-second rate; rate(x[r]) averages over r):",
         &[

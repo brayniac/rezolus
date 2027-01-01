@@ -279,7 +279,10 @@ pub fn request_rescan() {
 /// program read `value` (`struct bdev_name`) from its disk.
 pub fn note_unknown(dev: u32, value: &[u8]) {
     let Some(reported) = parse_reported(value) else {
-        debug!("block device slots: unknown-disk entry of {} bytes", value.len());
+        debug!(
+            "block device slots: unknown-disk entry of {} bytes",
+            value.len()
+        );
         return;
     };
     REGISTRY
@@ -591,7 +594,14 @@ mod tests {
     fn scan_reads_dev_size_and_diskseq_and_skips_empty_disks() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        sysfs_disk(root, "nvme0n1", Some("259:0"), "7814037168", Some("1"), true);
+        sysfs_disk(
+            root,
+            "nvme0n1",
+            Some("259:0"),
+            "7814037168",
+            Some("1"),
+            true,
+        );
         sysfs_disk(root, "loop0", Some("7:0"), "0", Some("5"), true);
         sysfs_disk(root, "sda", Some("8:0"), "1000", None, true);
         let mut devices = scan(root).unwrap();
@@ -609,7 +619,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for i in 0..100 {
-            sysfs_disk(root, &format!("dm-{i}"), Some(&format!("253:{i}")), "1000", Some("3"), false);
+            sysfs_disk(
+                root,
+                &format!("dm-{i}"),
+                Some(&format!("253:{i}")),
+                "1000",
+                Some("3"),
+                false,
+            );
         }
         sysfs_disk(root, "md0", Some("9:0"), "1000", Some("4"), false);
         sysfs_disk(root, "zram0", Some("252:0"), "1000", Some("5"), false);
@@ -658,11 +675,18 @@ mod tests {
         let c1 = kernel_dev("259:2").unwrap();
         let stale = kernel_dev("259:7").unwrap();
         let mut reported = BTreeMap::new();
-        for (dev, name, seq) in [(c0, "nvme0c0n1", 1), (c1, "nvme0c1n1", 2), (stale, "nvme9c9n9", 9)] {
+        for (dev, name, seq) in [
+            (c0, "nvme0c0n1", 1),
+            (c1, "nvme0c1n1", 2),
+            (stale, "nvme9c9n9", 9),
+        ] {
             reported.insert(dev, parse_reported(&name_value(name, seq)).unwrap());
         }
         // sda was reported too, before the scan found it.
-        reported.insert(kernel_dev("8:0").unwrap(), parse_reported(&name_value("sda", 4)).unwrap());
+        reported.insert(
+            kernel_dev("8:0").unwrap(),
+            parse_reported(&name_value("sda", 4)).unwrap(),
+        );
         r.reported = reported;
 
         let mut devices = scan(root).unwrap();
@@ -771,7 +795,10 @@ mod tests {
                     }
                     SlotChange::Occupy { slot } => {
                         let d = after.slots[slot].clone().unwrap();
-                        assert!(self.slots[slot].is_none(), "slot {slot} occupied while mapped");
+                        assert!(
+                            self.slots[slot].is_none(),
+                            "slot {slot} occupied while mapped"
+                        );
                         self.lookup.insert(d.dev, slot);
                         self.slots[slot] = Some(d);
                     }
@@ -800,7 +827,10 @@ mod tests {
         let mut r = Registry::new();
         let mut model = Model::new();
         for scan in [
-            vec![disk("dm-0", "253:0", Some(1)), disk("loop0", "7:0", Some(5))],
+            vec![
+                disk("dm-0", "253:0", Some(1)),
+                disk("loop0", "7:0", Some(5)),
+            ],
             vec![disk("loop0", "7:0", Some(5))],
             vec![disk("loop0", "7:0", Some(6))],
         ] {

@@ -248,31 +248,48 @@ On Linux the counters (`blockio_operations`, `blockio_bytes`,
 `blockio_errors`, `blockio_requeues`) are counted per disk and carry
 `device`, the kernel's name for the disk the request belongs to, as
 `/sys/block`, `/proc/diskstats` and `iostat` name it (`nvme1n1`, `sda`,
-`dm-0`, `loop3`). A request is counted under its whole disk, never a
-partition. `device="other"` counts requests whose disk has no slot yet (one
-attached since the last scan of `/sys/block`, for up to about two refreshes;
-one beyond the 63-disk cap) or that have no disk. Every counted request is
-counted under exactly one `device`, so `sum without (device) (...)`, or any
-`sum by (op)`, is the host-wide count these metrics carried before they had
-the label. A disk that is removed frees its series within about 10 s; a
-disk that later takes a removed one's name and number starts from zero (on
-kernels before 5.15, which have no `diskseq`, only when a scan saw the old
-one gone). The histograms (`blockio_size` and the
-three latencies) are host-wide: a histogram per disk costs 3968 bytes per
-possible CPU per histogram per disk slot, 254 MiB for the sixteen histograms
-over 64 slots at 64 CPUs, against 1.5 MiB for the counters.
+`dm-3`, `loop3`). A request is counted under its whole disk, never a
+partition. Each disk adds 40 series (4 operations, 4 byte counters, 28
+error classes and 4 requeue counters), up to 2,560 per host with the 63
+disks and `other`, where the host-wide counters have 40.
 
-Only devices that complete requests appear. Device-mapper targets other than
-request-based multipath (LVM, dm-crypt, dm-thin), md RAID and zram make no
-requests of their own: their I/O is counted on the disks beneath them. Two
-kinds of device are counted on top of the disk that serves them, as the
-host-wide counters always counted them: a loop device (its requests, then
-the backing file's I/O on the disk under the file) and request-based
-dm-multipath (the `dm-N` request, then its clone on the path `sdX`). To count
-each byte once, leave them out: `sum by (op)
-(irate(blockio_bytes{device!~"loop.*|dm-.*"}[5m]))`. A recording made by 5.x
-has no `device` label; its one series per `op` is the host total, and every
-dashboard shows the same for it as for a 6.x recording.
+`device="other"` counts requests whose disk has no slot: one attached since
+the last scan of `/sys/block` (for up to about two refreshes), one beyond
+the 63-disk cap, a request with no disk, and the requests of the first
+milliseconds after the agent starts, since the programs attach before the
+table is filled. Every counted request is counted under exactly one
+`device`, so a rate summed over `device` (`sum by (op) (irate(...))`) is
+the host-wide rate. The summed counter itself drops when a disk is
+removed, because that disk's series ends: its slot is freed within about
+10 s. A disk that later takes a removed one's name and number starts from
+zero (on kernels before 5.15, which have no `diskseq`, only when a scan
+saw the old one gone).
+
+A disk takes a slot when it completes requests: it has a blk-mq queue (an
+`mq` directory in `/sys/block/<name>`) and a nonzero size. Device-mapper
+targets other than request-based multipath (LVM, dm-crypt, dm-thin), md
+RAID, zram and the head disk of native NVMe multipath are bio-based: they
+make no requests of their own, take no slot, and their I/O is counted on
+the disks beneath them. With native NVMe multipath each path is a hidden
+disk (`nvme0c0n1`, `nvme0c1n1`) that has no `dev` file in `/sys/block`;
+the program reports such a disk the first time it meets it without a slot,
+and from the next scan its requests are counted under the path's name, one
+series per path. Two kinds of device are counted on top of the disk that
+serves them: a loop device (its requests, then the backing file's I/O on
+the disk under the file) and request-based dm-multipath (the `dm-N`
+request, then its clone on the path `sdX`). To count each byte once, leave
+them out: `sum by (op) (irate(blockio_bytes{device!~"loop.*|dm-.*"}[5m]))`.
+
+`drive_*` carries the NVMe controller (`nvme1`) in `device` where
+`blockio_*` carries the namespace (`nvme1n1`), so a join on `device`
+matches SATA and SAS disks only. A recording made by 5.x has no `device`
+label; its one series per `op` is the host total, and every dashboard
+shows the same for it as for a 6.x recording.
+
+The histograms (`blockio_size` and the three latencies) are host-wide: a
+histogram per disk costs 3968 bytes per possible CPU per histogram per disk
+slot, 248 MiB for the sixteen histograms over 64 slots at 64 CPUs, against
+1.5 MiB for the counters.
 
 On macOS there is no request trace. The sampler reads each
 `IOBlockStorageDriver`'s cumulative statistics from the I/O registry (the

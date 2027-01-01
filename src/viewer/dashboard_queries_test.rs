@@ -850,14 +850,22 @@ fn blockio_counter_queries_give_the_host_total_with_or_without_device() {
     let from_dashboards = queries.len();
     assert!(from_dashboards >= 8, "{from_dashboards} dashboard queries");
 
-    // MCP's example query and feature extraction's rankings.
+    // Feature extraction's rankings and the examples MCP's
+    // `describe-metrics` prints.
     queries.extend(
         crate::analysis::extract::rankings::DOMAIN_QUERIES
             .iter()
             .map(|(_, _, _, query)| query.to_string())
             .filter(|q| is_blockio_counter(q)),
     );
-    queries.insert("sum(irate(blockio_bytes[1m]))".to_string());
+    let examples: Vec<String> = crate::mcp::describe_metrics::QUERY_EXAMPLES
+        .iter()
+        .flat_map(|(_, examples)| examples.iter())
+        .map(|(query, _)| query.to_string())
+        .filter(|q| is_blockio_counter(q))
+        .collect();
+    assert!(examples.len() >= 2, "{} MCP examples", examples.len());
+    queries.extend(examples);
 
     // The Grafana dashboard, with its template variables filled in.
     let grafana: serde_json::Value =

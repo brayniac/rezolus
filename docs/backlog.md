@@ -476,8 +476,10 @@ written in the long layout, which metriken-query reads from 0.31.0
 decodes only its pages. Both items are gated on the refresh cost measured at
 fleet scale (docs/principles.md principle 16).
 
-- **Per-device block IO latency** — Idea. Tracked in #1241 (no device
-  dimension in `blockio`). The `blockio` sampler keeps host-wide histograms
+- **Per-device block IO latency** — Idea. The `blockio` counters carry
+  `device` (#1241), counted per disk in BPF through a slot table
+  (`src/agent/bpf/block_devices.rs`); the histograms do not. The `blockio`
+  sampler keeps host-wide histograms
   per `op` for device, queue and total time (`blockio_device_latency`,
   `blockio_queue_latency`, `blockio_total_latency`,
   `src/agent/samplers/blockio/linux/blockio/stats.rs`). BPF memory per
@@ -889,8 +891,9 @@ the CI guest while profiling `ext4_ops` and `xfs_log`.
 
 Source: [per-cgroup attribution for block I/O and network samplers](journal/2026-06-16-cgroup-io-attribution.md).
 Rezolus attributes CPU, scheduler, syscall and TLB activity per cgroup, but
-`blockio_*` is labeled only by `op` and `network_traffic` only by `direction` —
-so a hypervisor host cannot answer "which guest is doing this I/O?". Nothing is
+`blockio_*` is labeled by `op` and, on the counters, the disk (`device`), and
+`network_traffic` only by `direction` — so a hypervisor host cannot answer
+"which guest is doing this I/O?". Nothing is
 built: `blockio/linux/blockio/mod.bpf.c` and `network/linux/traffic/mod.bpf.c`
 contain no cgroup references.
 
@@ -900,8 +903,8 @@ contain no cgroup references.
   request as `rq → bio → bi_blkg → blkcg → css.id`, a CO-RE read against types
   already in the checked-in `vmlinux.h`. Add the counters to the `blockio`
   sampler's `requests` part (`count_request` in
-  `src/agent/samplers/blockio/linux/blockio/mod.bpf.c`). #1241 and #1294 ask
-  for the sibling device dimension.
+  `src/agent/samplers/blockio/linux/blockio/mod.bpf.c`), beside the per-disk
+  slot the counters already take there.
 - **`cgroup_network_bytes` / `_packets`, TX first** — Open, after blockio.
   `skb->sk` is populated for locally originated traffic at
   `net_dev_start_xmit`, so TX attributes; at `netif_receive_skb` it is typically

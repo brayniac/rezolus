@@ -35,18 +35,26 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
 - On Linux the `blockio` counters (`blockio_operations`, `blockio_bytes`,
   `blockio_errors`, `blockio_requeues`) are counted per disk in BPF and carry
   a `device` label, the kernel's name for the disk (`nvme1n1`, `sda`,
-  `dm-0`), so traffic on a boot volume can be told from traffic on a data
-  drive. Requests whose disk has no slot (attached since the last scan of
-  `/sys/block`, beyond 63 disks, or with no disk) are counted as
-  `device="other"`, so the sum over `device` is the host total the counters
-  carried before. A query that does not aggregate now returns a series per
-  disk: wrap it in `sum by (op) (...)`. The dashboards already sum, and the
-  Grafana dashboard's read and write throughput and IOPS panels now do too.
-  The latency and size histograms and the macOS counters stay host-wide. The
-  counter maps cost 24 KiB per possible CPU (1.5 MiB at 64 CPUs, against
-  384 KiB before), and the per-filesystem counter maps of `ext4_*`,
-  `xfs_log` and `memory_pagecache` are now sized to the possible CPUs rather than
-  1024, which takes `ext4_journal`'s from 8 MiB to 8 KiB per possible CPU.
+  `dm-3`), so traffic on a boot volume can be told from traffic on a data
+  drive. Only disks with a blk-mq queue take a slot: LVM, dm-crypt, md and
+  zram volumes are counted on the disks beneath them. With native NVMe
+  multipath each path (`nvme0c0n1`) is its own series. Requests whose disk
+  has no slot (attached since the last scan of `/sys/block`, beyond 63
+  disks, with no disk, or in the first milliseconds after the agent starts)
+  are counted as `device="other"`. Every counted request is counted under
+  exactly one `device`, so a rate summed over `device` is the host-wide
+  rate; the summed counter itself drops when a disk is removed, because that
+  disk's series ends. A query that does not aggregate now returns a series
+  per disk: wrap it in `sum by (op) (...)`. The dashboards already sum, and
+  the Grafana dashboard's read and write throughput and IOPS panels now do
+  too. Each disk adds 40 series, up to 2,560 per host, against 40 before.
+  `drive_*` names the NVMe controller (`nvme1`) in `device`, so a join on
+  `device` matches SATA and SAS disks only. The latency and size histograms
+  and the macOS counters stay host-wide. The counter maps cost 24 KiB per
+  possible CPU (1.5 MiB at 64 CPUs, against 384 KiB before), and the
+  per-filesystem counter maps of `ext4_*`, `xfs_log` and `memory_pagecache`
+  are now sized to the possible CPUs rather than 1024, which takes
+  `ext4_journal`'s from 8 MiB to 8 KiB per possible CPU.
 - The viewer's expanded chart of a host-wide counter that is also recorded per
   cgroup (CPU usage, runqueue wait, uninterruptible wait, context switches,
   migrations in one direction, syscalls, cycles, instructions, page cache

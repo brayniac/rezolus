@@ -5,7 +5,7 @@
 //! counter bank. A table in userspace gives each device it knows a slot, and
 //! writes `dev_t → slot` into a lookup hash the program reads. Slot 0 is
 //! "other": a device the table does not know (yet), or one past the cap, is
-//! counted there, so the sum over slots is every event. The reader of a
+//! counted there, so every event is counted in exactly one slot. The reader of a
 //! slotted map (`SlotCounters` in `bpf/counters.rs`) is the same for every
 //! table; a table only says how many slots it has, what slot 0 is called and
 //! where its assignment comes from.

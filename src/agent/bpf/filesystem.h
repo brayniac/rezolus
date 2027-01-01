@@ -3,8 +3,9 @@
 
 // Per-filesystem counter banks. A hook inside a filesystem has the device
 // (dev_t) in hand; this header turns it into a slot and indexes a counter map
-// laid out as MAX_CPUS x MAX_FILESYSTEMS cacheline-padded banks, which the
-// userspace FilesystemCounters reader (bpf/counters.rs) sums per slot.
+// laid out as possible CPUs x MAX_FILESYSTEMS cacheline-padded banks (declared
+// for MAX_CPUS, sized to the possible CPUs before load), which the userspace
+// FilesystemCounters reader (bpf/counters.rs) sums per slot.
 // Assignment and the slot-0 rule are documented in bpf/filesystems.rs.
 
 #ifndef FILESYSTEM_H
@@ -70,7 +71,7 @@ static __always_inline u32 file_dev(struct file* file) {
 }
 
 // Index of `counter` in this CPU's bank for `slot`; the reader computes the
-// same (counters.rs `filesystem_index`).
+// same (counters.rs `slot_index`).
 static __always_inline u32 fs_counter_idx(u32 slot, u32 counter, u32 width) {
     return (bpf_get_smp_processor_id() * MAX_FILESYSTEMS + slot) * width + counter;
 }
