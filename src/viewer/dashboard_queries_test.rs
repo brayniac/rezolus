@@ -764,3 +764,159 @@ fn every_dashboard_and_template_query_answers_on_a_dendro_archive() {
         empty_results.join("\n")
     );
 }
+
+/// The `blockio` counters carry `device` from 6.0 on (one series per disk,
+/// and `device="other"`), where a 5.x recording has one host-wide series.
+/// Every query a reader in this repository sends over them must give the
+/// same answer either way: the dashboards and the section template, the
+/// MCP and feature-extraction queries, and the Grafana dashboard. A query
+/// that does not aggregate returns a series per disk, and fails here.
+#[test]
+fn blockio_counter_queries_give_the_host_total_with_or_without_device() {
+    const OPS: [&str; 4] = ["read", "write", "flush", "discard"];
+    const ERRORS: [&str; 7] = [
+        "io",
+        "timeout",
+        "nospc",
+        "target",
+        "protection",
+        "unsupported",
+        "other",
+    ];
+    const DEVICES: [&str; 3] = ["nvme0n1", "nvme1n1", "other"];
+
+    // Every blockio counter series, without `device`.
+    let mut series: Vec<(&str, BTreeMap<String, String>)> = Vec::new();
+    for op in OPS {
+        let op_label = || BTreeMap::from([("op".to_string(), op.to_string())]);
+        series.push(("blockio_operations", op_label()));
+        series.push(("blockio_bytes", op_label()));
+        series.push(("blockio_requeues", op_label()));
+        for error in ERRORS {
+            let mut labels = op_label();
+            labels.insert("error".to_string(), error.to_string());
+            series.push(("blockio_errors", labels));
+        }
+    }
+
+    let timestamps: Vec<u64> = (0..TICKS).map(|i| ANCHOR + i * SECOND).collect();
+    let host = metriken_query::MemoryStore::builder()
+        .source("rezolus")
+        .sampling_interval_ms(1000)
+        .build();
+    let by_device = metriken_query::MemoryStore::builder()
+        .source("rezolus")
+        .sampling_interval_ms(1000)
+        .build();
+    for (n, (name, labels)) in series.iter().enumerate() {
+        // Each disk moves at its own rate, and the series differ from one
+        // another, so a query that mixes up series or disks differs too.
+        let rate = |d: u64| (n as u64 + 1) * 1_000 * (d + 1);
+        let mut total = vec![0u64; TICKS as usize];
+        for (d, device) in DEVICES.iter().enumerate() {
+            let values: Vec<u64> = (0..TICKS).map(|i| rate(d as u64) * i).collect();
+            for (t, v) in total.iter_mut().zip(&values) {
+                *t += v;
+            }
+            let mut labels = labels.clone();
+            labels.insert("device".to_string(), device.to_string());
+            by_device
+                .insert_counter_series(name, labels, timestamps.clone(), values, None)
+                .unwrap();
+        }
+        host.insert_counter_series(name, labels.clone(), timestamps.clone(), total, None)
+            .unwrap();
+    }
+
+    let is_blockio_counter = |q: &str| {
+        ["blockio_operations", "blockio_bytes", "blockio_errors", "blockio_requeues"]
+            .iter()
+            .any(|m| q.contains(m))
+    };
+
+    // The dashboards' and the section template's queries, generated against
+    // the recording with `device` so every gated plot is in.
+    let (exts, registry) = templates();
+    let mut queries: BTreeSet<String> = dashboard_queries(&by_device, &exts, &registry)
+        .iter()
+        .flat_map(sent_queries)
+        .filter(|q| is_blockio_counter(q))
+        .collect();
+    let from_dashboards = queries.len();
+    assert!(from_dashboards >= 8, "{from_dashboards} dashboard queries");
+
+    // MCP's example query and feature extraction's rankings.
+    queries.extend(
+        crate::analysis::extract::rankings::DOMAIN_QUERIES
+            .iter()
+            .map(|(_, _, _, query)| query.to_string())
+            .filter(|q| is_blockio_counter(q)),
+    );
+    queries.insert("sum(irate(blockio_bytes[1m]))".to_string());
+
+    // The Grafana dashboard, with its template variables filled in.
+    let grafana: serde_json::Value =
+        serde_json::from_str(include_str!("../../dashboard.json")).unwrap();
+    let mut exprs = Vec::new();
+    collect_exprs(&grafana, &mut exprs);
+    let grafana: Vec<String> = exprs
+        .into_iter()
+        .filter(|q| is_blockio_counter(q))
+        .map(|q| {
+            q.replace("job=~\"$host\",", "")
+                .replace("{job=~\"$host\"}", "")
+                .replace("$__rate_interval", "5m")
+        })
+        .collect();
+    assert!(grafana.len() >= 6, "{} Grafana queries", grafana.len());
+    queries.extend(grafana);
+
+    let start = (ANCHOR / SECOND) as f64 + 5.0;
+    let end = (ANCHOR / SECOND) as f64 + (TICKS - 1) as f64;
+    let answer = |store: &metriken_query::MemoryStore, query: &str| {
+        let result = store
+            .query_range(query, start, end, 1.0)
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let mut json = serde_json::to_value(&result).unwrap();
+        // Series in a stable order; a series that carries `device` stays
+        // different from any host-wide one.
+        if let Some(result) = json.get_mut("result").and_then(|r| r.as_array_mut()) {
+            result.sort_by_key(|s| s["metric"].to_string());
+        }
+        json
+    };
+    let mut differ = Vec::new();
+    for query in &queries {
+        let want = answer(&host, query);
+        assert!(
+            want["result"].as_array().is_some_and(|r| !r.is_empty()),
+            "{query} answers nothing on the host-wide recording"
+        );
+        if answer(&by_device, query) != want {
+            differ.push(query.clone());
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "{} of {} blockio counter queries answer differently once the series carry device:\n{}",
+        differ.len(),
+        queries.len(),
+        differ.join("\n")
+    );
+}
+
+/// Every `expr` string in a Grafana dashboard.
+fn collect_exprs(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                match (key.as_str(), value) {
+                    ("expr", serde_json::Value::String(expr)) => out.push(expr.clone()),
+                    _ => collect_exprs(value, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|i| collect_exprs(i, out)),
+        _ => {}
+    }
+}

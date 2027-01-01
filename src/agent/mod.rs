@@ -101,7 +101,9 @@ pub const MAX_PID: usize = 4194304;
 pub const MAX_FILESYSTEMS: usize = 64;
 
 /// The number of block device slots the per-disk `blockio` counters carry:
-/// slot 0 is "other", 63 are assignable. See `bpf/block_devices.rs`.
+/// slot 0 is "other", 63 are assignable. See `bpf/block_devices.rs`. Only
+/// the Linux sampler counts per disk.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const MAX_BLOCK_DEVICES: usize = 64;
 
 /// Runs Rezolus in `agent` mode in which it gathers systems telemetry and
