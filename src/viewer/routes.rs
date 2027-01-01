@@ -659,6 +659,8 @@ impl Drop for SetOnDrop {
     }
 }
 
+/// [`fidelity_batch_until`] judging every chart: the tests' handle.
+#[cfg(test)]
 pub(super) fn fidelity_batch_response(
     state: &AppState,
     capture: Option<&str>,
@@ -667,8 +669,9 @@ pub(super) fn fidelity_batch_response(
     fidelity_batch_until(state, capture, body, &|| false)
 }
 
-/// [`fidelity_batch_response`], stopping between charts once `gone`
-/// returns true (with an answer nobody reads).
+/// The answer to a `POST /api/v1/fidelity_batch` with body `body`, judged
+/// a chart at a time and stopping between charts once `gone` returns true
+/// (with an answer nobody reads).
 pub(super) fn fidelity_batch_until(
     state: &AppState,
     capture: Option<&str>,
