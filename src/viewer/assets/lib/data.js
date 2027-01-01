@@ -1095,6 +1095,40 @@ const dropUnavailable = (data, keep, unavailable) => {
     data.groups = (data.groups || []).filter((g) => (g.subgroups || []).length > 0);
 };
 
+// A section body's layout as its first fetch found it, before any chart was
+// dropped for having no data (dropUnavailable): the plots of each subgroup
+// of each group. Kept on the body under a symbol, which the section cache's
+// shallow copy carries, so a later fetch of the same body for another
+// window (a zoom, its reset, a cached page entered) asks about every chart
+// again: one empty in one window may have data in the next.
+const SECTION_LAYOUT = Symbol('sectionLayout');
+const rememberLayout = (data) => {
+    if (data[SECTION_LAYOUT]) return false;
+    data[SECTION_LAYOUT] = (data.groups || []).map((group) => ({
+        group,
+        subgroups: (group.subgroups || []).map((sg) => ({ sg, plots: (sg.plots || []).slice() })),
+    }));
+    return true;
+};
+// Put back every chart a fetch of `data` dropped. One put back is held
+// out of sight (`pending` 'hidden') until its query lands with data, and
+// dropped again if it lands empty.
+const restoreLayout = (data) => {
+    const shown = new Set();
+    for (const group of data.groups || []) {
+        for (const sg of group.subgroups || []) for (const plot of sg.plots || []) shown.add(plot);
+    }
+    data.groups = data[SECTION_LAYOUT].map(({ group, subgroups }) => {
+        group.subgroups = subgroups.map(({ sg, plots }) => {
+            sg.plots = plots.slice();
+            for (const plot of plots) if (!shown.has(plot)) plot.pending = 'hidden';
+            return sg;
+        });
+        return group;
+    });
+    if (data.metadata) delete data.metadata.unavailable_charts;
+};
+
 const defaultGetFidelity = (query, start, end, step, opts) =>
     ViewerApi.getFidelity(query, start, end, step, opts);
 
@@ -1282,8 +1316,15 @@ const createDataApi = ({
     // `plot.pending` until theirs land: true for a placeholder, 'hidden'
     // for one not drawn. Without it every query is sent at
     // once, as for a refetch of a section already on screen.
-    const processDashboardData = async (data, activeCgroupPattern, sectionRoute, { freshMetadata = false, isStale = null, signal = null, onPrimary = null } = {}) => {
+    // report: when given, `report.failed` counts the charts whose query
+    // failed (a superseded fetch counts none).
+    // A body fetched before is fetched with every chart its first fetch had,
+    // those dropped since for having no data included (restoreLayout);
+    // not a live or followed recording's poll (freshMetadata), which would
+    // ask again about every chart its recording lacks on each poll.
+    const processDashboardData = async (data, activeCgroupPattern, sectionRoute, { freshMetadata = false, isStale = null, signal = null, onPrimary = null, report = null } = {}) => {
         if (freshMetadata) { cachedMetadata = null; clearDisplayTiles(); }
+        if (!rememberLayout(data) && !freshMetadata) restoreLayout(data);
         const metadata = cachedMetadata || await fetchMetadata();
         // A superseded fetch's metadata may describe a recording that has
         // since been replaced, so it is not cached.
@@ -1374,6 +1415,7 @@ const createDataApi = ({
                 }
             } catch (e) {
                 if (superseded()) return;
+                if (report) report.failed++;
                 console.error(`Failed to execute PromQL query "${plot.promql_query}":`, e);
                 plot.data = [];
                 plot.boxplot = null;
@@ -1417,10 +1459,10 @@ const createDataApi = ({
         }
         await Promise.allSettled(secondary.map(run));
 
+        // A superseded fetch leaves the page to the one that superseded it.
+        if (superseded()) return data;
         dropUnavailable(data, () => false, unavailable);
-        for (const { plot } of secondary) {
-            if (!superseded()) plot.pending = false;
-        }
+        for (const { plot } of secondary) plot.pending = false;
         if (unavailable.length > 0) {
             data.metadata = data.metadata || {};
             data.metadata.unavailable_charts = unavailable;

@@ -8,7 +8,7 @@ import { FileUpload, CompareLanding, splitAlias } from './ui/landing.js';
 import { notify, showSaveModal } from './ui/overlays.js';
 import { setStorageScope, loadPayloadIntoStore, reportStore, clearStore, seedEventsFromMetadata } from './selection/selection.js';
 import { clearMetadataCache, processDashboardData, nativeInterval, stepAtLeast, sameExtent, CAPTURE_EXPERIMENT } from './data.js';
-import { initDashboard, cacheSectionResponse, bootstrapSharedSections, clearViewerCaches, resetLinkedViewState, reapplyFileMetadata, chartsState, getHeatmapEnabled, heatmapDataCache, fetchSectionHeatmapData, getActiveCgroupPattern, getRecording, setRecording, preloadSections, stopRefreshing, noteRecordingExtent } from './app.js';
+import { initDashboard, cacheSectionResponse, seedSectionResponse, windowToken, bootstrapSharedSections, clearViewerCaches, resetLinkedViewState, reapplyFileMetadata, chartsState, getHeatmapEnabled, heatmapDataCache, fetchSectionHeatmapData, getActiveCgroupPattern, getRecording, setRecording, preloadSections, stopRefreshing, noteRecordingExtent } from './app.js';
 
 // Splash: mounted on body before any async bootstrap step so the page
 // never shows a blank document while we fetch state. Replaced by the
@@ -183,8 +183,11 @@ const uploadParquet = async (file) => {
         }
 
         const data = await ViewerApi.getSection('overview');
+        // Noted as fetched for the window it was fetched for, so the first
+        // view is not fetched twice, and asked about when shown.
+        const token = windowToken();
         const processed = await processDashboardData(data, null, '/overview');
-        cacheSectionResponse('overview', processed);
+        seedSectionResponse('overview', processed, token);
         if (processed.sections) preloadSections(processed.sections);
 
         // The landing rule the first load follows (a comparison whose
