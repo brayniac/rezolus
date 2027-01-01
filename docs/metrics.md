@@ -728,55 +728,73 @@ reaches the tracepoint as the only one left (an exited leader still counts
 as one until it is released). The table costs one or two hash operations for
 each thread that reads the process as ended.
 
-On kernel 7.0 and later, an exit or exec handled by a `tp_btf` or `raw_tp`
-program can be missed when many threads exit at once. This was measured on
-7.0 only, in a 4-vCPU guest under software emulation: 256 processes of six
-threads each were killed together, three times per run, and over three runs
-`process_exit` missed 0, 62 and 24 of 768 exits, with the `tp_btf`
-program. In the same test, single exits, multithreaded exits and a burst ended
-by `pthread_exit` counted exactly, as did every burst on kernel 6.12. The
-likely cause, not confirmed, is that from 7.0 a tracepoint's `tp_btf` or
-`raw_tp` program can be preempted, and until it resumes the kernel skips that
-program for other exits on the same CPU (see [Recursion
-misses](#recursion-misses)). A skipped exit also leaves the thread's CPU time
-out of `cpu_usage_exited_tasks`, and its per-task series labelled until the
-sampler's next sweep finds it gone. `task_create` is not affected: its
-tracepoint runs with interrupts off.
+On kernel 7.0 and later, a `tp_btf` or `raw_tp` program at `sched_process_exit`
+or `sched_process_exec` can miss exits and execs when many threads exit at
+once: from 7.0 a tracepoint calls its programs with preemption on, and while a
+run is preempted the kernel skips that program for every other exit on the
+same CPU (see [Recursion misses](#recursion-misses)). A skipped exit is missing
+from `process_exit` and `cgroup_process_exit`, its thread's CPU time from
+`cpu_usage_exited_tasks`, and its per-task series stays labelled until the
+sampler's next sweep finds it gone. In a 4-vCPU guest under software
+emulation running Ubuntu's 7.0 kernel, with the `tp_btf` exit program, a
+workload of 18,105 exits of single processes, multithreaded processes and
+bursts of 256 processes killed together missed exits in 5 of 6 repeats, 134
+of 108,630 in all, and lost whole process exits in 3 of them. In every repeat
+the program's runs plus its `recursion_misses` equalled the exits: the lost
+exits were runs the kernel skipped and counted. That preemption caused the
+skips is read from the kernel source, not measured. `task_create` is not
+affected: its tracepoint runs with interrupts off.
 
-Exits and execs are handled by classic tracepoint programs
-(`handle__sched_process_exit_tp`, `handle__sched_process_exec_tp`) from Linux
-5.16, wherever tracefs lists the two events: under `/sys/kernel/debug/tracing`
-when that exists, else under `/sys/kernel/tracing`, where libbpf looks. A
-classic program runs with preemption off on every kernel: the tracepoint
-disables it before 7.0, and the perf path does from 7.0. Before mainline 5.16
-the perf path's record buffer is 2048 bytes and an exec of a longer path would
-make the kernel warn and skip the program, so there, and where tracefs does not
-list the events, as in a container without it mounted, the `tp_btf` program is
-used with kernel BTF and the `raw_tp` program without. Before 7.0 those do not
-skip this way; from 7.0 they can miss exits as above. The debug log names the
-program used. The classic programs attach through `perf_event_open`: where that
-is refused but `bpf()` is allowed, they do not attach, nothing falls back, and
-`cpu_usage` reads degraded.
+From 7.0, exits and execs are therefore handled by classic tracepoint programs
+(`handle__sched_process_exit_tp`, `handle__sched_process_exec_tp`), wherever
+tracefs lists the two events: under `/sys/kernel/debug/tracing` when that
+exists, else under `/sys/kernel/tracing`, where libbpf looks. A classic program
+runs with preemption off, so it is not skipped this way; in the same guest it
+missed 0 of 108,633 exits. Before 7.0, where the release cannot be read, and
+where tracefs does not list the events (as in a container without it mounted),
+the `tp_btf` program is used with kernel BTF and the `raw_tp` program without;
+before 7.0 a tracepoint runs them with preemption off. The change in 7.0 leaves
+nothing in the kernel to test for, so a kernel numbered below 7.0 that
+backports it keeps the `tp_btf` or `raw_tp` programs, can miss exits as above,
+and shows it in those programs' `rezolus_bpf_recursion_misses`. The debug log
+names the program used. The classic programs attach through
+`perf_event_open`: where that is refused but `bpf()` is allowed, they do not
+attach, nothing falls back, and `cpu_usage` reads degraded.
 
 A classic program shares one guard per CPU with every `kprobe` and classic
-`tracepoint` program on the host. That costs two things. An exit or exec is
-skipped while the guard is held on its CPU by a `bpf()` map operation from user
-space or, from 7.2, by a preemptible BPF program updating or deleting from a
-`BPF_MAP_TYPE_RHASH` map, when that operation is preempted; this lasts until it
-runs again, which can be a scheduler slice, and skips every exit and exec on
-that CPU until then. And an interrupt that lands while the exit or exec program
-runs loses every softirq of that interrupt's pass, which can last about 2 ms:
-they are not counted in `softirq` or `softirq_time`, whose programs are classic
-too and are skipped together, nor is a tick's category where `cpu_usage` reads
-it through a kprobe. `cpu_bandwidth`'s period-timer and unthrottle programs are
-skipped too when that interrupt is the CFS period timer and their kprobe twins
-are loaded. Any other kprobe or classic tracepoint program that runs in that
-softirq is skipped too, including those of `network_interfaces`,
-`tcp_retransmit`, `tcp_connect_latency` and, where its kprobe twin is loaded,
-`tcp_receive`. Neither program has a loop: the exit program's longest path is
-1,110 BPF instructions and the exec program's 1,481, a run estimated at a few
-microseconds, not measured. Both skips are counted in
-`rezolus_bpf_recursion_misses` of the program skipped, from kernel 6.7.
+`tracepoint` program on the host, which from 7.0 still loses two things:
+
+- An exit or exec is skipped while a `bpf()` map operation from user space
+  (or, from 7.2, a preemptible BPF program updating or deleting from a
+  `BPF_MAP_TYPE_RHASH` map) holds the guard on its CPU and is preempted,
+  until it runs again. With `bpf()` map updates and deletes looping on every
+  CPU, the classic exit program missed 392 of 18,105 exits in one run in
+  that guest.
+- While the exit or exec program runs, an interrupt on its CPU, and the
+  softirqs it runs on its way out, skip the agent's `kprobe` and classic
+  `tracepoint` programs: those of `network_interfaces` (`kfree_skb`,
+  `net_dev_xmit` and the driver transmit-timeout probes), `tcp_retransmit`,
+  `tcp_connect_latency`'s `tcp_destroy_sock`, and, where their kprobe twins
+  are loaded, `tcp_receive`, `cpu_usage`'s `cpuacct_account_field` (a tick's
+  CPU time by category) and `cpu_bandwidth`'s period-timer, throttle and
+  unthrottle programs. Programs that run only in process context are not
+  skipped. Measured on kernel 6.12 with default attribution, the exit
+  program's body took 314 ns a run after a fork and 357 ns after a fork and
+  exec, and the exec program's 103 ns; the perf path around a classic program
+  is not included.
+
+Both skips are counted in `rezolus_bpf_recursion_misses` of the program
+skipped, from kernel 6.7.
+
+`softirq` and `softirq_time` are counted by `tp_btf` programs at
+`softirq_entry` and `softirq_exit` where kernel BTF describes them, else by
+`raw_tp` programs, on every kernel. Neither takes the shared guard, so a
+classic or kprobe program, or a `bpf()` map operation, on the CPU does not
+make them skip. On a kernel without `PREEMPT_RT` a softirq runs with
+preemption off and no second softirq starts on its CPU before it ends, so
+they are not skipped at all. On `PREEMPT_RT` from 6.18 (without
+`PREEMPT_RT_NEEDS_BH_LOCK`) two softirqs on a CPU can interleave; a softirq's count
+or time can then be lost, or its time measured from the other's start.
 
 On Linux, `isolated` is `true` for a CPU listed in
 `/sys/devices/system/cpu/isolated` (see [cpu_cores](#cpu_cores)) and `false`

@@ -158,19 +158,21 @@ the skips per program as `rezolus_bpf_recursion_misses` (see
 misses there undercounts.
 
 Where a skip costs more than a count, the classic `tracepoint` can rank above
-`tp_btf`. A classic program runs with preemption off on every kernel: the
-tracepoint disables it before 7.0, and the perf path does from 7.0
-(`include/trace/perf.h:74`). The `cpu_usage` sampler's `sched_process_exit` and
-`sched_process_exec` programs are classic from 5.16 wherever tracefs lists the
-events, since a skipped exit loses the thread's CPU time from the exited totals
-and leaves its series labelled until the next sweep, and these hooks are rare
-enough that the classic path's extra cost per event does not matter. Before
-mainline 5.16 the perf path's 2048-byte record buffer is too small for a long
-exec path, and the tracepoint there runs with preemption off, so the `tp_btf`
-or `raw_tp` program stays. The preemptible kernels cannot be detected (the
-change is in inline tracepoint macros), so the classic programs are not gated
-on them. The classic program's shared guard is the price; the comment above
-those programs in `cpu/linux/usage/mod.bpf.c` describes it.
+`tp_btf` on the kernels where the skip happens. A classic program runs with
+preemption off: from 7.0 the perf path disables it (`include/trace/perf.h:74`).
+The `cpu_usage` sampler's `sched_process_exit` and `sched_process_exec`
+programs are classic from 7.0 wherever tracefs lists the events, since a
+skipped exit loses the thread's CPU time from the exited totals and leaves its
+series labelled until the next sweep. Before 7.0 they stay `tp_btf` or
+`raw_tp`: there the classic program gains nothing, costs more per event, and
+while it runs it makes every `kprobe` and classic `tracepoint` program in an
+interrupt on its CPU skip. The change in 7.0 cannot be detected (it is in
+inline tracepoint macros), so the choice is by release, and a backport to an
+older release keeps the old programs. The comment above those programs in
+`cpu/linux/usage/mod.bpf.c` lists what the classic programs still make skip.
+A program at a hook in an interrupt or softirq, such as `cpu_usage`'s
+`softirq_entry` and `softirq_exit`, should be `tp_btf` or `raw_tp`, whose
+guard no other program holds.
 
 **How to apply.**
 - New samplers default to the highest-preference attach the target supports.

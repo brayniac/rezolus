@@ -620,31 +620,36 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
 
 ### Fixed
 
-- **`cpu_usage` handles process exit and exec with classic tracepoint
-  programs from Linux 5.16, so that kernel 7.0 and later do not skip them.**
+- **`cpu_usage` counts every process exit and exec on Linux 7.0 and later.**
   From 7.0 the `tp_btf` and `raw_tp` programs at `sched_process_exit` and
   `sched_process_exec` can be preempted, and the kernel then skips that program
-  for other exits on the CPU until it resumes. A skipped exit is missing from
+  for other exits on the CPU until it resumes: a skipped exit was missing from
   `process_exit`, its CPU time from `cpu_usage_exited_tasks`, and its per-task
-  series stays labelled until the next sweep. A classic program runs with
-  preemption off on every kernel. The classic programs are used from 5.16
-  wherever tracefs lists the two events, since no kernel feature tells a
-  preemptible tracepoint apart; before mainline 5.16 a long exec path would
-  make the kernel warn in the classic program's perf path, and there the
-  `tp_btf` or `raw_tp` program is used, as before, and as wherever tracefs does
-  not list the events. A classic program shares a per-CPU guard with every
-  `kprobe` and classic tracepoint program, at a cost: an exit or exec is
-  skipped while a preempted `bpf()` map operation (or, from 7.2, a preemptible
-  program updating or deleting from a `BPF_MAP_TYPE_RHASH` map) holds it on
-  that CPU, which can last a scheduler slice; and an interrupt that lands while
-  the exit or exec program runs loses every softirq of its pass, which can last
-  about 2 ms, from `softirq` and `softirq_time`. Any other kprobe or classic
-  tracepoint program that runs in that softirq is skipped too, including those
-  of `network_interfaces`, `tcp_retransmit`, `tcp_connect_latency` and, where
-  its kprobe twin is loaded, `tcp_receive`. A classic program costs more per
-  exit and exec than a `tp_btf` one. Where `perf_event_open` is refused but
-  `bpf()` is allowed, the classic programs cannot attach, nothing falls back,
-  and `cpu_usage` reads degraded.
+  series stayed labelled until the next sweep. From 7.0, wherever tracefs lists
+  the two events, they are handled by classic tracepoint programs, which run
+  with preemption off. Before 7.0, where the release cannot be read, and where
+  tracefs does not list the events, the `tp_btf` or `raw_tp` programs are used
+  as before; a kernel numbered below 7.0 that backports the change can still
+  miss exits, and shows it in `rezolus_bpf_recursion_misses`. From 7.0 an exit
+  or exec is still skipped while a preempted `bpf()` map operation holds the
+  per-CPU guard that classic and kprobe programs share, and while the exit or
+  exec program runs, the agent's kprobe and classic tracepoint programs in an
+  interrupt on that CPU are skipped (`network_interfaces`, `tcp_retransmit`,
+  `tcp_connect_latency`'s `tcp_destroy_sock`, and where their kprobe twins are
+  loaded `tcp_receive`, `cpuacct_account_field` and `cpu_bandwidth`). Where
+  `perf_event_open` is refused but `bpf()` is allowed, the classic programs
+  cannot attach on 7.0 and later, nothing falls back, and `cpu_usage` reads
+  degraded.
+- **`softirq` and `softirq_time` no longer lose softirqs to other BPF
+  programs.** Their programs at `softirq_entry` and `softirq_exit` are now
+  `tp_btf` programs where kernel BTF describes those tracepoints, else
+  `raw_tp`, on every kernel. As classic tracepoint programs they were skipped
+  whenever any kprobe or classic tracepoint program, the agent's or another
+  tool's, or a `bpf()` map operation held the shared per-CPU guard on that CPU.
+  The programs are named `handle__softirq_entry_btf` and
+  `handle__softirq_exit_btf` (or `_raw`) in `/status` and in
+  `rezolus_bpf_recursion_misses`, in place of `softirq_enter` and
+  `softirq_exit`.
 - **`cpu_perf` reads `pmu-limited` when it runs on only some of the CPUs.**
   With `reserved_pmu_cpus` set and too few counters left on those CPUs,
   `/samplers`, `/status`, `rezolus status` and a recording's sampler status

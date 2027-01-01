@@ -1,9 +1,8 @@
 //! Collects CPU usage stats using BPF and traces:
 //! * `cpuacct_account_field`
-//! * `softirq_entry`
-//! * `softirq_exit`
-//! * `sched_process_exit`
-//! * `sched_process_exec`
+//! * `softirq_entry` and `softirq_exit` (`tp_btf`, else `raw_tp`)
+//! * `sched_process_exit` and `sched_process_exec` (classic tracepoints from
+//!   7.0 where tracefs lists them, else `tp_btf` or `raw_tp`; see `programs`)
 //! * `task_rename` — only with `task_attribution = true` or
 //!   `process_attribution = true`
 //!
@@ -558,10 +557,11 @@ fn init(config: Arc<Config>) -> SamplerResult {
         }
     );
 
-    // Exit and exec: the classic tracepoint programs from 5.16 wherever
+    // Exit and exec: the classic tracepoint programs from 7.0 wherever
     // tracefs lists the events, else the tp_btf twin with BTF, else the
-    // raw_tp twin (see programs.rs). The other tracepoint programs: the
-    // tp_btf twin with BTF, else the raw_tp twin. cpuacct_account_field: the
+    // raw_tp twin (see programs.rs). Softirq entry and exit: the tp_btf twins
+    // where kernel BTF describes both tracepoints, else the raw_tp twins.
+    // task_rename: the tp_btf twin with BTF, else the raw_tp twin. cpuacct_account_field: the
     // fentry twin (cheaper dispatch) where fentry can attach to it
     // (`kernel_can_fentry`), else the kprobe. task_rename relabels per-task
     // and per-process series, so neither twin loads without task_attribution
@@ -574,6 +574,9 @@ fn init(config: Arc<Config>) -> SamplerResult {
     let (exit_program, exec_program) = programs::lifecycle_programs(lifecycle_kernel);
     debug!("{NAME}: process exit by {exit_program}, exec by {exec_program}");
     let mut disabled = programs::unused_lifecycle_programs(lifecycle_kernel);
+    disabled.extend(programs::unused_softirq_programs(
+        kernel_btf_has_tracepoints(&programs::SOFTIRQ_TRACEPOINTS),
+    ));
     disabled.push(if fentry {
         "cpuacct_account_field_kprobe"
     } else {
@@ -820,6 +823,22 @@ impl OpenSkelExt for ModSkel<'_> {
         debug!(
             "{NAME} handle__sched_process_exec_raw() BPF instruction count: {}",
             self.progs.handle__sched_process_exec_raw.insn_cnt()
+        );
+        debug!(
+            "{NAME} handle__softirq_entry_btf() BPF instruction count: {}",
+            self.progs.handle__softirq_entry_btf.insn_cnt()
+        );
+        debug!(
+            "{NAME} handle__softirq_entry_raw() BPF instruction count: {}",
+            self.progs.handle__softirq_entry_raw.insn_cnt()
+        );
+        debug!(
+            "{NAME} handle__softirq_exit_btf() BPF instruction count: {}",
+            self.progs.handle__softirq_exit_btf.insn_cnt()
+        );
+        debug!(
+            "{NAME} handle__softirq_exit_raw() BPF instruction count: {}",
+            self.progs.handle__softirq_exit_raw.insn_cnt()
         );
         debug!(
             "{NAME} handle__task_rename_btf() BPF instruction count: {}",

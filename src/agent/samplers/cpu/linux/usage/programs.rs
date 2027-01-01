@@ -1,36 +1,41 @@
-// Which programs run `sched_process_exit` and `sched_process_exec`.
+// Which programs run `sched_process_exit`, `sched_process_exec`,
+// `softirq_entry` and `softirq_exit`.
 //
-// Each hook has three: a classic tracepoint program (`_tp`), a `tp_btf`
-// program (`_btf`) and a `raw_tp` program (`_raw`), sharing one handler in
-// mod.bpf.c. Exactly one of each hook's three is loaded.
+// Exit and exec each have three: a classic tracepoint program (`_tp`), a
+// `tp_btf` program (`_btf`) and a `raw_tp` program (`_raw`), sharing one
+// handler in mod.bpf.c. Exactly one of each hook's three is loaded.
 //
-// The classic program is loaded from 5.16 wherever tracefs lists the events.
-// Before 5.16 the perf path's record buffer is 2048 bytes, and an exec of a
-// longer path makes the kernel warn and skip the program; tracepoints there
-// run with preemption off, so the other programs do not skip.
+// From 7.0 a `tp_btf` or `raw_tp` program runs preemptible (7.0
+// `include/linux/tracepoint.h:305`; 6.19 `:284` still disables preemption
+// around a tracepoint's probes), and a run preempted at these hooks makes
+// the program skip every other run on that CPU until it resumes. A classic
+// program runs with preemption off: from 7.0 the perf path disables it
+// (include/trace/perf.h:74). So from 7.0 the classic program is loaded
+// wherever tracefs lists the events. Before 7.0 the `tp_btf` and `raw_tp`
+// programs do not skip this way, and the classic one would cost more per
+// event and share the global `bpf_prog_active` guard (see the comment above
+// the programs in mod.bpf.c), so the `tp_btf` program is loaded with kernel
+// BTF, else the `raw_tp` program. So is it where the release cannot be read
+// or parsed.
 //
-// From 7.0 a `tp_btf` or `raw_tp` program runs preemptible, and a run
-// preempted at these hooks makes the program skip every other run on that
-// CPU until it resumes. A classic program runs with preemption off on every
-// kernel: the tracepoint disables it before 7.0, and the perf path does from
-// 7.0 (include/trace/perf.h:74). The change is in inline tracepoint macros
-// (7.0 `include/linux/tracepoint.h:305`) and leaves no function, symbol or
-// type to test for, so choosing by it would mean choosing by kernel version,
-// which a backport defeats; 5.16 is the only release tested, and a kernel
-// with a backported larger buffer only keeps the other programs. From 5.16 to
-// 6.19 the classic program costs a little more per exit and exec and shares
-// the global `bpf_prog_active` guard (see the comment above the programs in
-// mod.bpf.c); exits and execs are rare enough for that cost not to decide it.
-// A release that cannot be read or parsed keeps the other programs.
+// The change in 7.0 is in inline tracepoint macros and leaves no function,
+// symbol or type to test for, so the choice is by release. A kernel before
+// 7.0 with the change backported keeps the `tp_btf` or `raw_tp` program, can
+// miss exits as 7.0 with those programs does, and shows it in that program's
+// `rezolus_bpf_recursion_misses`.
 //
 // A classic program attaches by the event's id in tracefs, which an agent in
 // a container may not have mounted. There the `tp_btf` program is loaded
-// with kernel BTF, else the `raw_tp` program, as before.
+// with kernel BTF, else the `raw_tp` program.
 //
 // A classic program also needs `perf_event_open`, which libbpf uses to attach
 // it. Where that is refused but `bpf()` is allowed, the attach fails, nothing
 // falls back to the other programs, and the sampler reads degraded (an
 // undeclared program is required, `sampler_status.rs`).
+//
+// Softirq entry and exit each have a `tp_btf` and a `raw_tp` program, on
+// every kernel: the `tp_btf` one where kernel BTF describes both
+// tracepoints, else the `raw_tp` one.
 
 /// The tracefs root libbpf reads a classic tracepoint's id from: debugfs's
 /// `tracing` directory when it exists, else `/sys/kernel/tracing`
@@ -69,12 +74,10 @@ pub(super) struct Kernel {
     pub release: Option<(u32, u32)>,
 }
 
-/// The first release whose perf path has room for any exec record: before
-/// it `PERF_MAX_TRACE_SIZE` is 2048 (v5.15
-/// `include/linux/trace_events.h:674`; 8192 at v5.16), and a longer record
-/// makes `perf_trace_buf_alloc` warn once and return NULL (v5.15
-/// `kernel/trace/trace_event_perf.c:402`), so the program does not run.
-const CLASSIC_FROM: (u32, u32) = (5, 16);
+/// The first release whose tracepoints call their probes with preemption on
+/// (7.0 `include/linux/tracepoint.h:305`), where a `tp_btf` or `raw_tp` exit
+/// or exec program can be preempted and skip other runs.
+const CLASSIC_FROM: (u32, u32) = (7, 0);
 
 /// The programs to load for exit and exec on `kernel`, as (exit, exec).
 pub(super) fn lifecycle_programs(kernel: Kernel) -> (&'static str, &'static str) {
@@ -98,6 +101,24 @@ pub(super) fn unused_lifecycle_programs(kernel: Kernel) -> Vec<&'static str> {
         .copied()
         .filter(|p| *p != exit && *p != exec)
         .collect()
+}
+
+/// The tracepoints the softirq programs attach to.
+pub(super) const SOFTIRQ_TRACEPOINTS: [&str; 2] = ["softirq_entry", "softirq_exit"];
+
+/// The softirq programs, as (entry, exit), by kind.
+const SOFTIRQ_BTF: [&str; 2] = ["handle__softirq_entry_btf", "handle__softirq_exit_btf"];
+const SOFTIRQ_RAW: [&str; 2] = ["handle__softirq_entry_raw", "handle__softirq_exit_raw"];
+
+/// The softirq programs not to load: the `raw_tp` ones when kernel BTF
+/// describes both tracepoints (`kernel_btf_has_tracepoints`), else the
+/// `tp_btf` ones.
+pub(super) fn unused_softirq_programs(btf_tracepoints: bool) -> [&'static str; 2] {
+    if btf_tracepoints {
+        SOFTIRQ_RAW
+    } else {
+        SOFTIRQ_BTF
+    }
 }
 
 /// Whether libbpf can find the id of every one of `events` (`category/name`)
@@ -162,13 +183,14 @@ mod tests {
         }
     }
 
-    const RELEASES: [Option<(u32, u32)>; 6] = [
+    const RELEASES: [Option<(u32, u32)>; 7] = [
         None,
         Some((5, 8)),
-        Some((5, 15)),
         Some((5, 16)),
         Some((6, 12)),
+        Some((6, 19)),
         Some((7, 0)),
+        Some((7, 4)),
     ];
 
     fn every_kernel() -> impl Iterator<Item = Kernel> {
@@ -184,8 +206,8 @@ mod tests {
     }
 
     #[test]
-    fn the_classic_programs_load_from_5_16_wherever_tracefs_lists_the_events() {
-        for release in [(5, 16), (6, 12), (7, 0), (7, 4), (8, 0)] {
+    fn from_7_0_the_classic_programs_load_wherever_tracefs_lists_the_events() {
+        for release in [(7, 0), (7, 4), (8, 0)] {
             for btf in [true, false] {
                 assert_eq!(
                     lifecycle_programs(Kernel {
@@ -200,11 +222,12 @@ mod tests {
         }
     }
 
-    /// Before 5.16 an exec of a long path would make the kernel warn in the
-    /// classic program's perf path.
+    /// Before 7.0 a tracepoint's probes run with preemption off, so the
+    /// `tp_btf` and `raw_tp` programs do not skip, and the classic one would
+    /// only cost more.
     #[test]
-    fn before_5_16_the_other_programs_load_though_tracefs_lists_the_events() {
-        for release in [(5, 15), (5, 8), (4, 19)] {
+    fn before_7_0_the_other_programs_load_though_tracefs_lists_the_events() {
+        for release in [(6, 19), (6, 12), (5, 16), (5, 15), (5, 8), (4, 19)] {
             for btf in [true, false] {
                 assert_eq!(
                     lifecycle_programs(Kernel {
@@ -262,6 +285,36 @@ mod tests {
                 "release: {release:?}"
             );
         }
+    }
+
+    /// The softirq programs are `tp_btf` where kernel BTF describes both
+    /// tracepoints and `raw_tp` elsewhere, on every release: their choice
+    /// does not read the release or tracefs.
+    #[test]
+    fn the_softirq_programs_are_tp_btf_with_btf_else_raw_tp() {
+        assert_eq!(
+            unused_softirq_programs(true),
+            ["handle__softirq_entry_raw", "handle__softirq_exit_raw"]
+        );
+        assert_eq!(
+            unused_softirq_programs(false),
+            ["handle__softirq_entry_btf", "handle__softirq_exit_btf"]
+        );
+    }
+
+    /// Each softirq program is in mod.bpf.c, attached to the hook its name
+    /// says, and no classic softirq program is left: it would share the
+    /// global guard with the classic exit and exec programs.
+    #[test]
+    fn the_softirq_programs_are_in_the_bpf_source() {
+        let source = include_str!("mod.bpf.c");
+        for (kind, programs) in [("tp_btf", SOFTIRQ_BTF), ("raw_tp", SOFTIRQ_RAW)] {
+            for (tracepoint, program) in SOFTIRQ_TRACEPOINTS.iter().zip(programs) {
+                let head = format!("SEC(\"{kind}/{tracepoint}\")\nint {program}(");
+                assert!(source.contains(&head), "mod.bpf.c lacks {head:?}");
+            }
+        }
+        assert!(!source.contains("SEC(\"tracepoint/irq/"));
     }
 
     /// Exactly one program of each hook stays loaded: two would run the

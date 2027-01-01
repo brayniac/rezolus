@@ -1424,12 +1424,52 @@ int handle__task_rename_raw(u64* ctx) {
     return account__task_rename(ctx, false);
 }
 
-SEC("tracepoint/irq/softirq_entry")
-int softirq_enter(struct trace_event_raw_softirq* args) {
+/*
+ * Softirq entry and exit
+ *
+ * TP_PROTO(unsigned int vec_nr) at both, from 5.8 to 7.4 (include/trace/
+ * events/irq.h:105). One handler each, with a tp_btf twin (the tracepoint in
+ * kernel BTF) and a raw_tp twin, on every kernel. A classic tracepoint program
+ * here would share the per-CPU bpf_prog_active guard with every kprobe and
+ * classic tracepoint program on the host, and a softirq that ran while any of
+ * them held the guard on its CPU (the classic exit program below, another
+ * agent's kprobe, a bpf() map operation) would be lost from the count and the
+ * time. A tp_btf or raw_tp program does not take that guard; it has a
+ * per-program recursion count instead (from 6.1; no check before), which only
+ * another run of the same program can hold.
+ *
+ * That cannot happen on a kernel without PREEMPT_RT. handle_softirqs (7.0
+ * kernel/softirq.c:579, 7.4 :625; __do_softirq at 5.8 :249) runs both
+ * tracepoints with SOFTIRQ_OFFSET in the preempt count, so the programs
+ * cannot be preempted, though the tracepoint itself no longer disables
+ * preemption from 7.0. A hard interrupt that lands meanwhile does not run
+ * softirqs on its way out, since in_interrupt() is true, so a second softirq
+ * cannot start on the CPU before this one's exit. So neither program misses
+ * through its own count, and softirq_start holds one stamp per CPU.
+ *
+ * On PREEMPT_RT, softirqs run in task context and the programs can be
+ * preempted. Up to 6.17, and from 6.18 with PREEMPT_RT_NEEDS_BH_LOCK, the
+ * per-CPU softirq_ctrl.lock keeps any other task from running softirqs on
+ * that CPU meanwhile (7.0 kernel/softirq.c:169), so again no second run can
+ * start there. From 6.18 without that option, another task on the CPU can run
+ * softirqs while one is preempted: two softirqs on a CPU can interleave, and
+ * a program preempted mid-run makes another run on that CPU a miss. An entry
+ * without its exit leaves its stamp, which the next entry on the CPU
+ * overwrites or the next exit uses, charging that softirq from the older
+ * entry. An exit without its entry finds the stamp zeroed by the last exit
+ * and adds nothing, or finds another softirq's stamp and charges from it.
+ * The counts stay exact when only an exit is lost. Interleaved softirqs share
+ * the one stamp per CPU whichever kind of program reads it.
+ */
+
+static __always_inline int account_softirq_entry(u32 vec) {
     u32 cpu = bpf_get_smp_processor_id();
+    if (cpu >= MAX_CPUS || vec >= SOFTIRQ_GROUP_WIDTH)
+        return 0;
+
     u64 ts = bpf_ktime_get_ns();
 
-    u32 idx = cpu * SOFTIRQ_GROUP_WIDTH + args->vec;
+    u32 idx = cpu * SOFTIRQ_GROUP_WIDTH + vec;
     u32 start_idx = cpu * 8;
 
     bpf_map_update_elem(&softirq_start, &start_idx, &ts, 0);
@@ -1438,9 +1478,11 @@ int softirq_enter(struct trace_event_raw_softirq* args) {
     return 0;
 }
 
-SEC("tracepoint/irq/softirq_exit")
-int softirq_exit(struct trace_event_raw_softirq* args) {
+static __always_inline int account_softirq_exit(u32 vec) {
     u32 cpu = bpf_get_smp_processor_id();
+    if (cpu >= MAX_CPUS || vec >= SOFTIRQ_GROUP_WIDTH)
+        return 0;
+
     u64 *start_ts, dur = 0;
     u32 idx, cpuusage_idx;
     u32 start_idx = cpu * 8;
@@ -1457,7 +1499,7 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
 
     dur = bpf_ktime_get_ns() - *start_ts;
 
-    idx = SOFTIRQ_GROUP_WIDTH * cpu + args->vec;
+    idx = SOFTIRQ_GROUP_WIDTH * cpu + vec;
     array_add(&softirq_time, idx, dur);
     if (pid == 0) {
         cpuusage_idx = CPU_USAGE_GROUP_WIDTH * cpu + SYSTEM_OFFSET;
@@ -1469,62 +1511,74 @@ int softirq_exit(struct trace_event_raw_softirq* args) {
     return 0;
 }
 
+SEC("tp_btf/softirq_entry")
+int handle__softirq_entry_btf(u64* ctx) {
+    return account_softirq_entry((u32)ctx[0]);
+}
+
+SEC("raw_tp/softirq_entry")
+int handle__softirq_entry_raw(u64* ctx) {
+    return account_softirq_entry((u32)ctx[0]);
+}
+
+SEC("tp_btf/softirq_exit")
+int handle__softirq_exit_btf(u64* ctx) {
+    return account_softirq_exit((u32)ctx[0]);
+}
+
+SEC("raw_tp/softirq_exit")
+int handle__softirq_exit_raw(u64* ctx) {
+    return account_softirq_exit((u32)ctx[0]);
+}
+
 /*
  * Process exit and exec: which program runs them
  *
- * The classic tracepoint programs (`_tp`) are loaded from 5.16 where tracefs
- * lists the event; the tp_btf twin (kernel BTF) or the raw_tp twin where it
- * does not, and before 5.16 (`lifecycle_programs` in programs.rs). Before
- * mainline 5.16 the perf path's record buffer is 2048 bytes (5.15
- * include/linux/trace_events.h:674), and an exec of a longer path makes the
- * kernel warn and skip the program (5.15 kernel/trace/trace_event_perf.c:402);
- * tracepoints there run with preemption off, so the other programs do not
- * skip.
+ * From 7.0 a tracepoint calls its probes under SRCU with preemption enabled
+ * (7.0 include/linux/tracepoint.h:305; 6.19 :284 still disables preemption
+ * around them), and a tp_btf or raw_tp program runs with only migration
+ * disabled, behind a per-program, per-CPU recursion count (7.0
+ * kernel/trace/bpf_trace.c:2079). A run preempted while it holds the count
+ * makes every other run of that program on that CPU a skip, counted in
+ * recursion_misses, until the preempted task runs again. A skipped exit is not
+ * folded into the exited totals, its process exit is not counted, and its
+ * slot keeps its labels until userspace's sweep. A classic program runs with
+ * preemption off: the perf path disables it from 7.0 (include/trace/perf.h:74).
  *
- * From 7.0 a tracepoint calls its probes under SRCU with preemption enabled,
- * and a tp_btf or raw_tp program runs with only migration disabled, behind a
- * per-program, per-CPU recursion count (7.0 kernel/trace/bpf_trace.c:2079).
- * A run preempted while it holds the count makes every other run of that
- * program on that CPU a skip, counted in recursion_misses, until the
- * preempted task runs again. A skipped exit is not folded into the exited
- * totals, its process exit is not counted, and its slot keeps its labels
- * until userspace's sweep. A classic program runs with preemption off on
- * every kernel: the tracepoint disables it before 7.0, and the perf path does
- * from 7.0 (include/trace/perf.h:74), so that skip cannot happen there. No
- * kernel feature says which of the two a kernel does, so the classic
- * programs are used from 5.16, before 7.0 too.
+ * So from 7.0, where tracefs lists the events, exit and exec are the classic
+ * programs (`_tp`); before 7.0, and where the release cannot be read or
+ * tracefs does not list the events, the tp_btf twin with kernel BTF, else the
+ * raw_tp twin (`lifecycle_programs` in programs.rs). The change leaves no
+ * function, symbol or type to test for, so the choice is by release: a kernel
+ * before 7.0 with the change backported keeps the tp_btf or raw_tp program,
+ * can miss exits, and shows it in that program's recursion_misses.
  *
  * In exchange, a classic program shares the per-CPU bpf_prog_active guard
  * (trace_call_bpf) with every kprobe, classic tracepoint and perf_event
- * program on the host, whoever loaded it:
+ * program on the host, whoever loaded it. What that costs, from 7.0:
  *
- * - An exit or exec is skipped when the guard is already held on its CPU.
- *   These hooks fire in process context, outside any other program of the
- *   family, so the holder is a bpf() map operation from user space or, from
- *   7.2, a preemptible BPF program updating or deleting from a
- *   BPF_MAP_TYPE_RHASH map (7.4 kernel/bpf/hashtab.c:3152 and 3272). Both
- *   raise the guard with only migration disabled (bpf_disable_instrumentation)
- *   and can be preempted on a preemptible kernel.
+ * - An exit or exec is skipped while a bpf() map operation from user space
+ *   (or, from 7.2, a preemptible BPF program updating or deleting from a
+ *   BPF_MAP_TYPE_RHASH map, 7.4 kernel/bpf/hashtab.c:3152 and 3272) holds the
+ *   guard on its CPU and is preempted. These hooks fire in process context,
+ *   outside any other program of the family, so no other holder is possible.
  *
- * - While one of these programs runs, an interrupt on its CPU may run
- *   pending softirqs on its way out. Any classic or kprobe program in them,
- *   softirq_enter and softirq_exit below among them, finds the guard held and
- *   is skipped. Both are skipped for the same softirq, so its count and its
- *   time are lost rather than misattributed. So is a tick's
- *   cpuacct_account_field where the kprobe twin is loaded, and so are
- *   cpu_bandwidth's period-timer and unthrottle programs when that interrupt
- *   is the CFS period timer and their kprobe twins are loaded.
+ * - While the exit or exec program runs, an interrupt on its CPU finds the
+ *   guard held, and so do the softirqs it runs on its way out: the agent's
+ *   classic and kprobe programs there are skipped. Those are
+ *   network_interfaces' kfree_skb, net_dev_xmit and driver tx-timeout
+ *   programs, tcp_retransmit, tcp_connect_latency's tcp_destroy_sock, and,
+ *   where their kprobe twins are loaded, tcp_receive, cpuacct_account_field
+ *   (the tick) and cpu_bandwidth's period-timer, throttle and unthrottle
+ *   programs. Programs that run only in process context are not hit. The
+ *   softirq entry and exit programs above are tp_btf or raw_tp and are not hit.
  *
- * The first lasts until the preempted operation runs again, which can be a
- * scheduler slice, and skips every exit and exec on that CPU until then. The
- * second needs an interrupt to land in a run of one of these programs, and
- * then loses every softirq of that interrupt's pass, which can last about
- * 2 ms (MAX_SOFTIRQ_TIME, 7.0 kernel/softirq.c:543). Neither program has a
- * loop or calls a subprogram: the longest path through the exit program is
- * 1,110 BPF instructions with 123 helper calls, and through the exec program
- * 1,481 with 169, most of them bpf_probe_read_kernel. A run is estimated at
- * a few microseconds, not measured; the usual path, with per-task and
- * per-process attribution off, is much shorter.
+ * Neither program has a loop or calls a subprogram: the longest path through
+ * the exit program is 1,110 BPF instructions with 123 helper calls, and
+ * through the exec program 1,481 with 169, most of them bpf_probe_read_kernel.
+ * Measured on 6.12 with default attribution, the program body (run_time_ns,
+ * which leaves out the perf path around it) averaged 314 ns per exit after a
+ * fork, 357 ns per exit after a fork and exec, and 103 ns per exec.
  *
  * The exiting or exec'ing task is current at both call sites on every kernel
  * from 5.8 (do_exit's tsk = current; exec_binprm passes current), so the

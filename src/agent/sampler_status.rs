@@ -628,7 +628,7 @@ mod tests {
             health: None,
             programs: vec![
                 ProgramStatus {
-                    name: "softirq_enter".into(),
+                    name: "handle__softirq_entry_btf".into(),
                     attached: true,
                     error: None,
                     intent: Some(ProbeIntent::Required),
@@ -791,9 +791,9 @@ mod tests {
     #[test]
     fn old_program_status_without_new_fields_still_deserializes() {
         // Payload produced before this change (no intent/verdict/etc.).
-        let json = r#"{"name":"softirq_enter","attached":true}"#;
+        let json = r#"{"name":"handle__softirq_entry_btf","attached":true}"#;
         let p: ProgramStatus = serde_json::from_str(json).unwrap();
-        assert_eq!(p.name, "softirq_enter");
+        assert_eq!(p.name, "handle__softirq_entry_btf");
         assert!(p.attached);
         assert_eq!(p.intent, None);
         assert_eq!(p.verdict, ProbeVerdict::Ok);

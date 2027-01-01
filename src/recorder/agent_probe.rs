@@ -414,7 +414,7 @@ mod tests {
             ("cpu_bandwidth", 28),
             ("cpu_perf", 2),
             ("cpu_tlb_flush", 3),
-            ("cpu_usage", 10),
+            ("cpu_usage", 14),
             ("ext4_alloc", 20),
             ("ext4_journal", 30),
             ("ext4_ops", 8),
