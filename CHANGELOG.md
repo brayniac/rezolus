@@ -41,7 +41,8 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   estimate, and `lookup = false` in `[samplers.ext4_ops]` leaves it out.
   An operation that is off, or that the kernel cannot attach to (write and
   rename included), now has no counters and no `ext4_op_latency` samples,
-  where write and rename read 0 before. The ext4 dashboard's Operations group draws the three. (#1534)
+  where write and rename read 0 before. The ext4 dashboard's Operations
+  group draws the three. (#1534)
 - `ext4_alloc` counts blocks added to hash-indexed directories,
   `ext4_dir_splits{kind="leaf"}` for a full leaf block split in two and
   `{kind="index"}` for a new index block (a full index node split, or a
