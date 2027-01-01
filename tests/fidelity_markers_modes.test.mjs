@@ -92,3 +92,16 @@ test('a comparison fetches at a full-width budget, the dashboard otherwise at a 
         window.innerWidth = saved;
     }
 });
+
+test('a link to a service chart keeps its route when the file metadata names no services (the server)', () => {
+    for (const hash of ['#/service/svc/chart/slow', '#/service/svc']) {
+        window.location.hash = hash;
+        init({ fileMetadata: {} });
+        assert.equal(window.location.hash, hash);
+    }
+    // A service this load does not have is still dropped.
+    window.location.hash = '#/service/other/chart/slow';
+    init({ fileMetadata: {} });
+    assert.equal(window.location.hash, '');
+    window.location.hash = '#/cpu';
+});

@@ -1747,6 +1747,17 @@ const initDashboard = (config = {}) => {
     // that actually have a section in this load; if the hash points at
     // anything else, drop it so `defaultRoute` kicks in.
     const validServiceNames = new Set();
+    // The section list names every service section of this load, combined
+    // instances (`svc@host`) included. The server's file metadata has no
+    // `service_instances` (the WASM viewer derives it), so without the
+    // list a link to a service page or chart landed on Overview there.
+    for (const s of getCachedSections()) {
+        const route = typeof s?.route === 'string' ? s.route : '';
+        if (!route.startsWith('/service/')) continue;
+        const name = route.slice('/service/'.length).split('/')[0];
+        validServiceNames.add(name);
+        try { validServiceNames.add(decodeURIComponent(name)); } catch (_) { /* kept as is */ }
+    }
     if (categoryName) {
         validServiceNames.add(categoryName);
     } else {
