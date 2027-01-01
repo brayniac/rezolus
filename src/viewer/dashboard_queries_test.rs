@@ -829,9 +829,14 @@ fn blockio_counter_queries_give_the_host_total_with_or_without_device() {
     }
 
     let is_blockio_counter = |q: &str| {
-        ["blockio_operations", "blockio_bytes", "blockio_errors", "blockio_requeues"]
-            .iter()
-            .any(|m| q.contains(m))
+        [
+            "blockio_operations",
+            "blockio_bytes",
+            "blockio_errors",
+            "blockio_requeues",
+        ]
+        .iter()
+        .any(|m| q.contains(m))
     };
 
     // The dashboards' and the section template's queries, generated against

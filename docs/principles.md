@@ -246,9 +246,11 @@ sixth, `process_table`, in `cpu_usage` (below). The choice is principled:
 - **`CgroupCounters`** (`CGROUP_SHARDS` = 16 dense copies of a per-cgroup
   array, summed at refresh for the live cgroup slots) — for per-cgroup
   counters, which every CPU running one of the cgroup's tasks writes.
-- **`FilesystemCounters`** (a cacheline-padded bank per CPU and filesystem
-  slot, summed at refresh) — for per-filesystem counters, which every CPU
-  writes.
+- **`SlotCounters`** (a cacheline-padded bank per CPU and device slot,
+  summed at refresh; `FilesystemCounters` with slots from the mount table,
+  `BlockDeviceCounters` with slots from `/sys/block`) — for per-filesystem
+  and per-disk counters, which every CPU writes. Slot 0 is "other", so the
+  sum over slots is every event.
 
 Padding solves cross-CPU contention. A task runs on one CPU at a time, so
 a per-task slot has one writer and packing wins. A cgroup's tasks run on

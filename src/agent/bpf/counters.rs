@@ -1,5 +1,5 @@
-use super::*;
 use super::slots::{slot_changes, Assignment, SlotChange, SlotItem, SlotTable};
+use super::*;
 use crate::agent::{CGROUP_SHARDS, MAX_CGROUPS, MAX_CPUS};
 
 use libbpf_rs::{Map, MapCore, MapFlags};
@@ -487,7 +487,7 @@ pub(crate) fn slot_index(
 /// (fsync, allocation, completions on per-CPU queues), so it is `Counters`'
 /// writer pattern, not `PackedCounters`' one-writer-per-slot. The map costs
 /// possible CPUs × `T::SLOTS` × bank bytes, allocated eagerly by the kernel
-/// (the builder sizes it to the possible CPUs before load): 64 KiB per
+/// (the builder sizes it to the possible CPUs before load): 8 KiB per
 /// possible CPU for `ext4_journal`'s 16-wide bank, 24 KiB per possible CPU for
 /// `blockio`'s three maps. The refresh reads only possible CPUs × occupied
 /// slots.
@@ -565,9 +565,7 @@ impl<'a, T: SlotTable> SlotCounters<'a, T> {
                 let (key, value) = T::OTHER;
                 identity.assign(
                     0,
-                    [(key.to_string(), value.to_string())]
-                        .into_iter()
-                        .collect(),
+                    [(key.to_string(), value.to_string())].into_iter().collect(),
                 );
 
                 SlotMap {

@@ -239,15 +239,47 @@ storage system tuning, application optimization, and capacity planning.
 | Metric | Description | Metadata |
 |--------|-------------|----------|
 | `blockio_size` | Distribution of blockio operation sizes | `op={read,write,flush,discard}` |
-| `blockio_operations` | The number of completed operations for block devices | `op={read,write,flush,discard}` |
-| `blockio_bytes` | The number of bytes transferred for block devices | `op={read,write,flush,discard}` |
-| `blockio_errors` | Terminal block IO failures, by the request's `blk_status_t`: `io` is `BLK_STS_IOERR` or `BLK_STS_MEDIUM`; `timeout` `BLK_STS_TIMEOUT`; `nospc` `BLK_STS_NOSPC`; `target` `BLK_STS_TARGET` or a reservation conflict (`BLK_STS_NEXUS`, named `BLK_STS_RESV_CONFLICT` from Linux 6.5); `protection` `BLK_STS_PROTECTION`; `unsupported` `BLK_STS_NOTSUPP`; `other` every other status, including `BLK_STS_INVAL`. From Linux 5.8 to 5.15 the tracepoint reports the status's errno (`-EIO`, `-EBADE`, ...), which lands in the same class, except `BLK_STS_ZONE_RESOURCE`, a status drivers return at dispatch | `op={read,write,flush,discard}`, `error={io,timeout,nospc,target,protection,unsupported,other}` |
+| `blockio_operations` | The number of completed operations for block devices | `op={read,write,flush,discard}`, `device` (Linux) |
+| `blockio_bytes` | The number of bytes transferred for block devices | `op={read,write,flush,discard}`, `device` (Linux) |
+| `blockio_errors` | Terminal block IO failures, by the request's `blk_status_t`: `io` is `BLK_STS_IOERR` or `BLK_STS_MEDIUM`; `timeout` `BLK_STS_TIMEOUT`; `nospc` `BLK_STS_NOSPC`; `target` `BLK_STS_TARGET` or a reservation conflict (`BLK_STS_NEXUS`, named `BLK_STS_RESV_CONFLICT` from Linux 6.5); `protection` `BLK_STS_PROTECTION`; `unsupported` `BLK_STS_NOTSUPP`; `other` every other status, including `BLK_STS_INVAL`. From Linux 5.8 to 5.15 the tracepoint reports the status's errno (`-EIO`, `-EBADE`, ...), which lands in the same class, except `BLK_STS_ZONE_RESOURCE`, a status drivers return at dispatch | `op={read,write,flush,discard}`, `error={io,timeout,nospc,target,protection,unsupported,other}`, `device` (Linux) |
+| `blockio_requeues` | Requests the driver handed back to the block layer to be dispatched again (`block_rq_requeue`) | `op={read,write,flush,discard}`, `device` (Linux) |
+
+On Linux the counters (`blockio_operations`, `blockio_bytes`,
+`blockio_errors`, `blockio_requeues`) are counted per disk and carry
+`device`, the kernel's name for the disk the request belongs to, as
+`/sys/block`, `/proc/diskstats` and `iostat` name it (`nvme1n1`, `sda`,
+`dm-0`, `loop3`). A request is counted under its whole disk, never a
+partition. `device="other"` counts requests whose disk has no slot yet (one
+attached since the last scan of `/sys/block`, for up to about two refreshes;
+one beyond the 63-disk cap) or that have no disk. Every counted request is
+counted under exactly one `device`, so `sum without (device) (...)`, or any
+`sum by (op)`, is the host-wide count these metrics carried before they had
+the label. A disk that is removed frees its series within about 10 s; a
+disk that later takes a removed one's name and number starts from zero (on
+kernels before 5.15, which have no `diskseq`, only when a scan saw the old
+one gone). The histograms (`blockio_size` and the
+three latencies) are host-wide: a histogram per disk costs 3968 bytes per
+possible CPU per histogram per disk slot, 254 MiB for the sixteen histograms
+over 64 slots at 64 CPUs, against 1.5 MiB for the counters.
+
+Only devices that complete requests appear. Device-mapper targets other than
+request-based multipath (LVM, dm-crypt, dm-thin), md RAID and zram make no
+requests of their own: their I/O is counted on the disks beneath them. Two
+kinds of device are counted on top of the disk that serves them, as the
+host-wide counters always counted them: a loop device (its requests, then
+the backing file's I/O on the disk under the file) and request-based
+dm-multipath (the `dm-N` request, then its clone on the path `sdX`). To count
+each byte once, leave them out: `sum by (op)
+(irate(blockio_bytes{device!~"loop.*|dm-.*"}[5m]))`. A recording made by 5.x
+has no `device` label; its one series per `op` is the host total, and every
+dashboard shows the same for it as for a 6.x recording.
 
 On macOS there is no request trace. The sampler reads each
 `IOBlockStorageDriver`'s cumulative statistics from the I/O registry (the
 counters `iostat` reads), unprivileged, and sums them over every driver,
 disk images included. It publishes `blockio_operations` and `blockio_bytes`
-for reads and writes, and the macOS-only counters below. Nothing writes the
+for reads and writes, host-wide (no `device` label), and the macOS-only
+counters below. Nothing writes the
 latency histograms, `blockio_size`, `blockio_errors` or `blockio_requeues`
 there; the histograms appear with no value. Setting `requests = false` turns
 the macOS sampler off; `latency` has no effect.

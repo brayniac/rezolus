@@ -416,10 +416,7 @@ mod tests {
         devices.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(
             devices,
-            vec![
-                disk("nvme0n1", "259:0", Some(1)),
-                disk("sda", "8:0", None),
-            ]
+            vec![disk("nvme0n1", "259:0", Some(1)), disk("sda", "8:0", None),]
         );
     }
 
