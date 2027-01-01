@@ -629,73 +629,29 @@ pub(super) struct CaptureQuery {
 /// `dashboard::fidelity::BatchRequest`, the answer each chart's figures by
 /// id. A selector several charts read is read once. The WASM viewer
 /// answers the same from `WasmCaptureRegistry::fidelity_batch`.
-///
-/// A page the client has left is not judged to the end: axum drops this
-/// handler's future when the connection closes, which sets `gone`, and the
-/// batch stops at the next chart, giving the query slot back.
 async fn fidelity_batch_handler(
     Query(params): Query<CaptureQuery>,
     State(state): State<Arc<AppState>>,
     body: String,
 ) -> Response {
-    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _on_drop = SetOnDrop(Arc::clone(&gone));
     on_query_slot(&state, move |state| {
-        fidelity_batch_until(state, params.capture.as_deref(), &body, &|| {
-            gone.load(Ordering::Relaxed)
-        })
-        .into_response()
+        fidelity_batch_response(state, params.capture.as_deref(), &body).into_response()
     })
     .await
 }
 
-/// Sets its flag when dropped: a handler's future dropped by axum, the
-/// client gone.
-struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for SetOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
-/// [`fidelity_batch_until`] judging every chart: the tests' handle.
-#[cfg(test)]
 pub(super) fn fidelity_batch_response(
     state: &AppState,
     capture: Option<&str>,
     body: &str,
 ) -> Json<ApiResponse<Vec<dashboard::fidelity::BatchAnswer>>> {
-    fidelity_batch_until(state, capture, body, &|| false)
-}
-
-/// The answer to a `POST /api/v1/fidelity_batch` with body `body`, judged
-/// a chart at a time and stopping between charts once `gone` returns true
-/// (with an answer nobody reads).
-pub(super) fn fidelity_batch_until(
-    state: &AppState,
-    capture: Option<&str>,
-    body: &str,
-    gone: &dyn Fn() -> bool,
-) -> Json<ApiResponse<Vec<dashboard::fidelity::BatchAnswer>>> {
     let req = match dashboard::fidelity::parse_batch(body) {
         Ok(req) => req,
         Err(e) => return ApiResponse::err(e, "bad_data"),
     };
-    let capture = capture.unwrap_or(capture_registry::BASELINE_ID);
-    let Some(data) = state.captures.get_by_id(capture) else {
-        return ApiResponse::err(
-            format!("capture '{capture}' not attached"),
-            "capture_not_found",
-        );
-    };
-    let mut run = dashboard::fidelity::BatchRun::new(req);
-    while !run.step(data.as_ref(), 1) {
-        if gone() {
-            return ApiResponse::err("the client is gone".to_string(), "canceled");
-        }
-    }
-    ApiResponse::ok(run.finish())
+    run_query(state, capture, |data| {
+        Ok(dashboard::fidelity::batch(data, &req))
+    })
 }
 
 /// Display-mode range query: decimate to per-bucket boxplots and return the

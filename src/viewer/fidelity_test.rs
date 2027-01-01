@@ -9,9 +9,7 @@ use rez::fixtures::{
 };
 
 use super::combined_test::{uuids_of, view};
-use super::routes::{
-    fidelity_batch_response, fidelity_batch_until, fidelity_response, FidelityParams,
-};
+use super::routes::{fidelity_batch_response, fidelity_response, FidelityParams};
 
 const SEC: u64 = 1_000_000_000;
 
@@ -405,36 +403,4 @@ fn a_batch_reads_each_range_apart() {
     assert_eq!(wasm, server);
     let (alone, _) = both(&path, params("fast_g", 600, None, None));
     assert_eq!(server["data"][1]["data"], alone["data"]);
-}
-
-/// A batch whose client has gone stops between charts rather than judging
-/// the page to the end: the server's handler sets the flag when axum drops
-/// its future.
-#[test]
-fn a_batch_stops_once_the_client_is_gone() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = cadences(dir.path());
-    let state = view(&path, &[]);
-    let t0 = ANCHOR as f64 / 1e9;
-    let body = serde_json::json!({"start": t0, "end": t0 + 600.0, "step": 1.0, "charts": [
-        {"id": "a", "query": "fast_g"},
-        {"id": "b", "query": "slow_g"},
-        {"id": "c", "query": "fast_g", "step": 5.0},
-    ]})
-    .to_string();
-    let asked = std::cell::Cell::new(0);
-    let gone = || {
-        asked.set(asked.get() + 1);
-        true
-    };
-    let answer = serde_json::to_value(&fidelity_batch_until(&state, None, &body, &gone).0).unwrap();
-    assert_eq!(answer["status"], "error");
-    assert_eq!(answer["errorType"], "canceled");
-    assert_eq!(asked.get(), 1, "it stops after the first chart");
-    // Not gone: every chart is judged, as fidelity_batch_response does.
-    let whole =
-        serde_json::to_value(&fidelity_batch_until(&state, None, &body, &|| false).0).unwrap();
-    let plain = serde_json::to_value(&fidelity_batch_response(&state, None, &body).0).unwrap();
-    assert_eq!(whole, plain);
-    assert_eq!(whole["data"].as_array().unwrap().len(), 3);
 }
