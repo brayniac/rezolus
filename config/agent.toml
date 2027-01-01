@@ -338,6 +338,12 @@ enabled = false
 # CUPTI PM sampling (SM utilization, DRAM throughput, L2 hit rate, occupancy)
 # requires Turing+ GPU and is only available when built with --features cupti.
 [samplers.gpu_nvidia]
+# A sweep of the NVML queries takes about 52 ms per GPU (measured on an L4,
+# mostly the two PCIe throughput calls, which sample for 20 ms each), so the
+# sweep runs on its own cadence, off the async worker, and the values of the
+# last completed sweep are served between sweeps. Default 1s. See
+# docs/metrics.md#gpu_nvidia.
+# interval = "1s"
 
 # Produces AMD GPU metrics using the ROCm SMI library (librocm_smi64.so),
 # loaded at runtime. Disabled automatically on hosts without ROCm or AMD GPUs.

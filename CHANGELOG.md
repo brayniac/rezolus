@@ -1630,6 +1630,18 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
 
 ### Changed
 
+- **`gpu_nvidia` sweeps NVML on a blocking thread at its own interval**
+  (`[samplers.gpu_nvidia] interval`, default 1s), and a refresh returns without
+  waiting for the sweep. Before, the sweep ran on the agent's only runtime
+  thread, about 52 ms per GPU on an NVIDIA L4 (the two PCIe throughput calls
+  take 22 ms each), and no other sampler, HTTP request or stream made progress
+  meanwhile. The values served are the last completed sweep's, so a consumer
+  polling faster than the interval sees them repeated, and a value can be up
+  to about one interval, plus one consumer period, plus one sweep old; the
+  acquisition window says when it was read. `gpu_pcie_throughput` is NVML's
+  own ~20 ms sample, as before, and its description now says so. The GPM
+  metrics cover the time between two sweeps rather than two refreshes.
+
 - Calls that change a directory or an inode are counted as `op="metadata"`
   instead of `op="filesystem"` in `syscall`, `cgroup_syscall` and
   `syscall_latency`. They take a lock and, on a journaling filesystem, a

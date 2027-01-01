@@ -1,5 +1,48 @@
+//! NVIDIA GPU metrics from NVML (and, on Hopper and later, GPM).
+//!
+//! ## Cadence: a documented departure from principle 10
+//!
+//! An NVML query is a call into the driver, not an mmap load, and some are
+//! slow. On an NVIDIA L4 (driver 550) a sweep of one GPU takes about 52 ms,
+//! idle or under load; the two `nvmlDeviceGetPcieThroughput` calls (receive
+//! and transmit) are 22 ms each of it, since NVML samples PCIe traffic for
+//! 20 ms inside the call (see `docs/journal/2026-12-31-nvml-call-cost.md`).
+//! Made inline in `refresh`, that held the agent's only runtime thread for
+//! the whole sweep, so no other sampler, HTTP request or stream made
+//! progress meanwhile, and a sweep's cost grows with the number of GPUs.
+//!
+//! So the sweep reads on its own bounded cadence (principle 17):
+//! `[samplers.gpu_nvidia] interval`, default 1 s. `refresh` only asks the
+//! [`BlockingWorker`] for a permit; when a sweep is due it dispatches the
+//! sweep to the blocking pool and returns without waiting for it, and
+//! otherwise it returns at once. Consumers read the values of the last
+//! sweep that completed, so the poll that starts a sweep publishes the one
+//! before it. A consumer polling at the interval (the worker admits a poll
+//! up to 50 ms early, for timer jitter) gets a new sweep each poll as long
+//! as a sweep finishes before the next poll; one polling faster sees the
+//! same values repeated. The
+//! acquisition window `gpu_nvidia_devices` is stamped by the blocking task
+//! around the NVML calls, so it says when the values were read.
+//!
+//! `gpu_pcie_throughput` is NVML's own ~20 ms sample taken inside the call,
+//! not an average over the interval. That was already so when the sweep ran
+//! inline; reading on the blocking pool only changes how old the served
+//! value can be (up to about one interval plus one consumer period plus one
+//! sweep).
+
 const NAME: &str = "gpu_nvidia";
 
+/// Built-in sweep cadence when `[samplers.gpu_nvidia] interval` is unset.
+///
+/// One second is the interval recordings are usually taken at. A sweep of
+/// one L4 takes about 52 ms, and eight GPUs would take about 0.42 s if the
+/// cost scales per GPU (not measured), so a consumer polling every second
+/// still gets a new sweep on every poll. A shorter interval would make
+/// the sweep run back to back on large hosts for values (clocks, power,
+/// memory, PCIe) that a 1 s recording cannot resolve more finely anyway.
+const DEFAULT_READ_INTERVAL: Duration = Duration::from_secs(1);
+
+use crate::agent::samplers::blocking::{recover_lock, BlockingWorker, Cadence, SCRAPE_TOLERANCE};
 use crate::agent::*;
 
 use metriken::GaugeGroup;
@@ -8,7 +51,8 @@ use nvml_wrapper::enums::gpm::GpmMetricId;
 use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::gpm::{gpm_metrics_get, GpmSample};
 use nvml_wrapper::Nvml;
-use tokio::sync::Mutex;
+
+use std::time::Duration;
 
 mod stats;
 mod video;
@@ -172,8 +216,24 @@ fn init(config: Arc<Config>) -> SamplerResult {
         other => anyhow::Error::from(other),
     })?;
 
+    let interval = config
+        .sampler_interval(NAME)
+        .unwrap_or(DEFAULT_READ_INTERVAL);
+
+    debug!(
+        "{NAME}: sweeping {} GPU(s) every {interval:?}",
+        inner.devices
+    );
+
     Ok(Some(Box::new(Nvidia {
-        inner: inner.into(),
+        inner: Arc::new(std::sync::Mutex::new(inner)),
+        // From dispatch: a sweep that outlasts the interval (many GPUs, or a
+        // short configured interval) is followed by the next one on the
+        // first refresh after it finishes, so the values stay as fresh as
+        // the sweep allows. Admission happens only on a refresh, so the
+        // consumers still bound how often the sweep runs.
+        worker: BlockingWorker::new(NAME, interval, Cadence::FromDispatch)
+            .with_tolerance(SCRAPE_TOLERANCE),
     })))
 }
 
@@ -185,7 +245,13 @@ static SAMPLER_ENTRY: crate::agent::samplers::SamplerEntry = crate::agent::sampl
 };
 
 struct Nvidia {
-    inner: Mutex<NvidiaInner>,
+    /// Shared with the blocking sweep, which needs `&mut` for the GPM
+    /// samples. Only the sweep locks it; the worker's permit keeps two
+    /// sweeps from running at once.
+    inner: Arc<std::sync::Mutex<NvidiaInner>>,
+    /// Admits one sweep at a time, at most once per interval from dispatch
+    /// (principle 17), less `SCRAPE_TOLERANCE`.
+    worker: BlockingWorker,
 }
 
 #[async_trait]
@@ -195,8 +261,18 @@ impl Sampler for Nvidia {
     }
 
     async fn refresh(&self) {
-        let mut inner = self.inner.lock().await;
-        let _ = inner.refresh().await;
+        // Admission is all that runs on the sample cycle: a try-lock and a
+        // time check. The NVML calls run on the blocking pool, and this
+        // refresh does not wait for them; the values it leaves in place are
+        // the last completed sweep's.
+        let Some(permit) = self.worker.try_acquire() else {
+            return;
+        };
+
+        let inner = self.inner.clone();
+        permit.spawn(move || {
+            recover_lock(NAME, &inner).refresh_nvml();
+        });
     }
 }
 
@@ -409,11 +485,11 @@ impl NvidiaInner {
         })
     }
 
-    pub async fn refresh(&mut self) -> Result<(), std::io::Error> {
-        self.refresh_nvml();
-        Ok(())
-    }
-
+    // Runs only on the blocking pool, dispatched by `Nvidia::refresh` under
+    // the worker's permit, so this is `GPU_NVIDIA_ACQ`'s single writer
+    // (principle 18): the group is acquired and finished here, around the
+    // NVML calls, and never on the runtime thread.
+    //
     // Acquisition-group bracket (principle 18): ONE group for the whole
     // device sweep — see `stats::GPU_NVIDIA_ACQ`'s doc comment for the
     // grounding/ruling (mirrors `gpu_amd_smi`). Every NVML/GPM call below is

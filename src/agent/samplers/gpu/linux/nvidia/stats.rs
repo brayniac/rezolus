@@ -14,8 +14,9 @@ const MAX_GPUS: usize = 32;
 /// (all NVML/GPM reads for every GPU, one contiguous synchronous loop, same
 /// "device sweep" read-section shape and grounding as `gpu_amd_smi`'s
 /// `GPU_AMD_SMI_ACQ` — see its doc comment). Single writer:
-/// `NvidiaInner::refresh_nvml`, called only from this sampler's own
-/// `Sampler::refresh`.
+/// `NvidiaInner::refresh_nvml`, which runs only on the blocking pool, one
+/// sweep at a time under the sampler's `BlockingWorker` permit; the
+/// sampler's `Sampler::refresh` only dispatches it.
 pub static GPU_NVIDIA_ACQ: AcquisitionGroup =
     AcquisitionGroup::new(super::NAME, "gpu_nvidia_devices");
 
@@ -49,14 +50,14 @@ pub static GPU_PCIE_BANDWIDTH: GaugeGroup = GaugeGroup::new(MAX_GPUS);
 
 #[metric(
     name = "gpu_pcie_throughput",
-    description = "The current PCIe receive throughput in Bytes/s.",
+    description = "The PCIe receive throughput in Bytes/s, as NVML sampled it over ~20 ms during the last completed sweep (not an average over the sweep interval). The value can be up to about one sweep interval, plus one consumer period, plus one sweep old.",
     metadata = { vendor = "nvidia", direction = "receive", unit = "bytes/second", acq_group = "gpu_nvidia_devices" }
 )]
 pub static GPU_PCIE_THROUGHPUT_RX: GaugeGroup = GaugeGroup::new(MAX_GPUS);
 
 #[metric(
     name = "gpu_pcie_throughput",
-    description = "The current PCIe transmit throughput in Bytes/s.",
+    description = "The PCIe transmit throughput in Bytes/s, as NVML sampled it over ~20 ms during the last completed sweep (not an average over the sweep interval). The value can be up to about one sweep interval, plus one consumer period, plus one sweep old.",
     metadata = { vendor = "nvidia", direction = "transmit", unit = "bytes/second", acq_group = "gpu_nvidia_devices" }
 )]
 pub static GPU_PCIE_THROUGHPUT_TX: GaugeGroup = GaugeGroup::new(MAX_GPUS);

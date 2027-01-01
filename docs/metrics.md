@@ -1441,7 +1441,7 @@ consumption, and thermal conditions.
 |--------|-------------|----------|
 | `gpu_memory` | The amount of GPU memory | `state={free,used}` |
 | `gpu_pcie_bandwidth` | The PCIe bandwidth | `direction=receive` |
-| `gpu_pcie_throughput` | The current PCIe throughput | `direction={receive,transmit}` |
+| `gpu_pcie_throughput` | The PCIe throughput in bytes per second, as NVML sampled it over about 20 ms during the last completed sweep (see [Sweep cadence](#sweep-cadence)) | `direction={receive,transmit}` |
 | `gpu_power_usage` | The current power usage in milliwatts | |
 | `gpu_energy_consumption` | The energy consumption in milliJoules | |
 | `gpu_temperature` | The current temperature in degrees Celsius | |
@@ -1457,6 +1457,43 @@ consumption, and thermal conditions.
 | `gpu_encoder_fps_average` | The trailing average frames per second of all active encoder sessions; absent when the session count is 0 | |
 | `gpu_encoder_latency_average` | The average encode latency, in nanoseconds; absent when the session count is 0 | |
 
+#### Sweep cadence
+
+The NVML queries are calls into the driver, and some are slow: on an NVIDIA
+L4 with driver 550, one sweep of one GPU took a median of 52.6 ms idle and
+51.8 ms under load, 83-85% of it in the two `nvmlDeviceGetPcieThroughput`
+calls (receive and transmit), which take about 22 ms each because NVML
+samples PCIe traffic for 20 ms inside the call. Several GPUs have not been
+measured; at that cost per GPU, eight would take about 0.42 s.
+
+So the sweep does not run on the scrape cycle. At most once per `interval`
+(default 1s) a refresh dispatches the sweep to a blocking thread and returns
+without waiting for it; the values served are those of the last sweep that
+completed, and the poll that starts a sweep serves the one before it. A
+scrape arriving up to 50ms early counts as due, so timer jitter does not
+make a consumer polling at `interval` miss sweeps. A sweep that runs longer
+than the interval is followed by the next one on the first refresh after it
+finishes. Set the interval in the sampler's section:
+
+```toml
+[samplers.gpu_nvidia]
+interval = "1s"
+```
+
+At a 1 s recording interval with the default, each recorded value comes
+from the sweep the previous poll started, about one second earlier, as long
+as a sweep finishes before the next poll. A consumer polling faster than the
+interval sees the same values repeated. The acquisition window
+(`gpu_nvidia_devices`) brackets the NVML calls of the sweep, so it says when
+the values were read, not when they were served.
+
+`gpu_pcie_throughput` is NVML's own sample over about 20 ms inside the call,
+not an average over the interval; a burst between two sweeps is not seen. A
+value can be up to about one interval, plus one consumer period, plus one
+sweep old. The GPM metrics (Hopper and later) are computed between two
+consecutive sweeps, so each covers the time between them: about one
+interval when consumers poll at least that often.
+
 #### Video engines
 
 The video engines (NVENC, NVDEC, NVJPG and OFA) are separate hardware from the
@@ -1466,7 +1503,7 @@ not measure how busy they are. On an NVIDIA L4 with driver 550, one unpaced
 decoded on the CPU (encoder 50%), 1% while NVDEC decoded (decoder 25%), and 2%
 while the GPU did both.
 
-Each refresh makes five NVML calls per GPU for them:
+Each sweep makes five NVML calls per GPU for them:
 `nvmlDeviceGetEncoderUtilization`, `nvmlDeviceGetDecoderUtilization`,
 `nvmlDeviceGetJpgUtilization`, `nvmlDeviceGetOfaUtilization` and
 `nvmlDeviceGetEncoderStats`. On that L4 they added about 4.0 ms to a refresh
@@ -1476,7 +1513,7 @@ transcoding (48.4 to 50.9 ms) (p50, built without LTO).
 A query that gives no value (NVML returns `NOT_SUPPORTED`, the driver's NVML
 library lacks the JPEG or optical-flow function, or any other error) leaves
 its metrics absent for that sample; it is never recorded as 0. A GPU that
-cannot be opened on a refresh has all of these metrics absent for that
+cannot be opened on a sweep has all of these metrics absent for that
 sample. The startup line `GPU N does not support: ...` names each video query
 NVML reported as unsupported, and a JPEG or optical-flow query the driver
 lacks as `jpg_utilization (not in this driver)` or `ofa_utilization (not in
