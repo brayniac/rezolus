@@ -231,6 +231,7 @@ pub(crate) const METRIC_SAMPLERS: &[(&str, &str)] = &[
     ("ext4_allocations", "ext4_alloc"),
     ("ext4_allocations_by_criterion", "ext4_alloc"),
     ("ext4_bitmap_loads", "ext4_alloc"),
+    ("ext4_dir_splits", "ext4_alloc"),
     ("ext4_errors", "ext4_journal"),
     ("ext4_freed_blocks", "ext4_alloc"),
     ("ext4_inode_loads", "ext4_alloc"),

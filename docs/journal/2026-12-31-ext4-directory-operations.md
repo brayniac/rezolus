@@ -135,12 +135,12 @@ bpf`, x86_64 headers; arm64 the same), with `cgroup_attribution` folded to
 
 Every exit program also calls the 227-instruction `value_to_index`
 subprogram for the histogram bucket, as before. The lookup pair has the
-shape of the rename pair, whose run time was measured at 339 ns entry and
-651 ns exit with the per-cgroup path on, and whose exit hook drops to about
-266 ns with it off (`2026-09-28-filesystem-telemetry-gaps.md`, *Deferred*).
-So a lookup should cost about 0.6 µs of program time plus about 0.3 µs of
-trampoline, some 0.9 µs, with `cgroup_attribution` off. This is an
-inference from the rename measurement, not a measurement.
+shape of the rename pair. The rename pair measured 339 ns entry and 651 ns
+exit with the per-cgroup path on. That path cost 265 ns in the fsync and
+write exits (`2026-09-28-filesystem-telemetry-gaps.md`, *Deferred*), so a
+lookup should cost about 0.73 µs of program time (339 + 651 - 265 ns) plus
+about 0.3 µs of trampoline, some 1.0 µs, with `cgroup_attribution` off. This
+is an inference from the rename measurement, not a measurement.
 
 Because lookups follow dentry-cache misses rather than the application's
 call rate, they are the one operation whose rate can be far above the

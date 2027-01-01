@@ -37,7 +37,7 @@ Upgrading from 5.x: see `site/docs/upgrade.html`
   series: `lookup` (a name not in the dentry cache, found or not), `create`
   (a new regular file: `open` with `O_CREAT`, or `mknod` of a regular file;
   not `O_TMPFILE`, `symlink` or `link`) and `mkdir`. The sampler was already
-  opt-in; lookup runs on every dentry-cache miss, about 0.9 µs each by
+  opt-in; lookup runs on every dentry-cache miss, about 1.0 µs each by
   estimate, and `lookup = false` in `[samplers.ext4_ops]` leaves it out.
   The ext4 dashboard's Operations group draws the three. (#1534)
 - `ext4_alloc` counts blocks added to hash-indexed directories,

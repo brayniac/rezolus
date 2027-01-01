@@ -178,7 +178,7 @@ fn select_split_programs(
             Vec::new(),
         )
     } else {
-        const REASON: &str = "fentry cannot attach to do_split and ext4_append with the 
+        const REASON: &str = "fentry cannot attach to do_split and ext4_append with the \
                               arguments the programs read on this kernel";
         (
             Vec::new(),
@@ -266,7 +266,7 @@ fn init_now(config: Arc<Config>) -> SamplerResult {
     let (split_required, split_unavailable) = select_split_programs(&arities);
     if !split_unavailable.is_empty() {
         info!(
-            "{NAME}: fentry cannot attach to do_split and ext4_append as the programs expect 
+            "{NAME}: fentry cannot attach to do_split and ext4_append as the programs expect \
              ({arities:?}); ext4_dir_splits reads 0"
         );
     }

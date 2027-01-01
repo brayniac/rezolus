@@ -697,6 +697,8 @@ mod tests {
         assert_eq!(subsystem_of("tcp_bytes", &[], true), "tcp_traffic");
         // memory_free is declared in memory/linux/meminfo/stats.rs.
         assert_eq!(subsystem_of("memory_free", &[], true), "memory_meminfo");
+        // ext4_dir_splits is Linux-only and starts with no sampler's name.
+        assert_eq!(subsystem_of("ext4_dir_splits", &[], true), "ext4_alloc");
         // a cgroup_* metric: declared inside its owning sampler's own
         // module (there is no separate cgroup sampler).
         assert_eq!(subsystem_of("cgroup_syscall", &[], true), "syscall");
